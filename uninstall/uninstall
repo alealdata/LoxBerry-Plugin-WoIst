@@ -1,0 +1,10 @@
+#!/bin/bash
+# Runs as root before the plugin files are removed: stop the service, leave no login data and keys behind
+if [ -z "$LBHOMEDIR" ]; then
+    [ -r /etc/environment ] && . /etc/environment
+fi
+[ -n "$LBHOMEDIR" ] || exit 0
+BIN="$LBHOMEDIR/bin/plugins/woist/woist.sh"
+[ -f "$BIN" ] && LBHOMEDIR="$LBHOMEDIR" bash "$BIN" stop >/dev/null 2>&1
+rm -rf /dev/shm/woist "$LBHOMEDIR/data/plugins/woist" "$LBHOMEDIR/data/plugins/woist.upgrade" "$LBHOMEDIR/data/plugins/woist.backup"
+exit 0

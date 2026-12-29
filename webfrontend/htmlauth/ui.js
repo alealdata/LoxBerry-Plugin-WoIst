@@ -1,0 +1,512 @@
+/* Wo ist? - web page */
+"use strict";
+let D = null, dirty = false, tagWay = 0;
+const root = document.getElementById("wo-root"), $ = id => document.getElementById(id);
+const esc = s => String(s === undefined || s === null ? "" : s).replace(/[&<>"']/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+root.addEventListener("input", () => { dirty = true; });
+
+function toast(text, bad) {
+  const t = $("wo-toast");
+  t.textContent = text; t.className = "show" + (bad ? " bad" : "");
+  clearTimeout(t.h); t.h = setTimeout(() => { t.className = ""; }, bad ? 8000 : 3500);
+}
+async function api(action, data) {
+  try {
+    const r = await fetch("ajax.php", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(Object.assign({ action }, data)) });
+    const j = await r.json();
+    if (!j.ok && action !== "get") toast(j.error || "Das hat nicht geklappt", true);
+    return j;
+  } catch (e) { toast("Keine Antwort vom LoxBerry", true); return { ok: false }; }
+}
+// runs an action behind a button, then draws the page again
+async function run(btn, action, data, text) {
+  btn.disabled = true;
+  const r = await api(action, data);
+  btn.disabled = false;
+  if (r.ok) { dirty = false; toast(r.text || text || "Gespeichert"); }
+  await load();
+  return r;
+}
+const num = (v, d) => Number(v).toLocaleString("de-AT", { minimumFractionDigits: d || 0, maximumFractionDigits: d || 0 });
+const km = v => v < 1 ? `${num(v * 1000)}\u00a0m` : `${num(v, 1)}\u00a0km`;
+const ago = m => m < 1 ? "gerade eben" : m < 60 ? `vor ${m}\u00a0min` : m < 2880 ? `vor ${Math.round(m / 60)}\u00a0h` : `vor ${Math.round(m / 1440)} Tagen`;
+const card = (title, body) => `<section class="ds-card">${title ? `<h2 class="ds-title">${title}</h2>` : ""}${body}</section>`;
+const field = (label, input, hint) => `<label class="ds-field">${label}${input}${hint ? `<span class="ds-hint">${hint}</span>` : ""}</label>`;
+const input = (id, value, more) => `<input class="ds-input" id="${id}" value="${esc(value)}" ${more || ""}>`;
+const check = (id, on, label, hint) => `<label class="ds-check"><input type="checkbox" id="${id}" ${on ? "checked" : ""}><span>${label}${hint ? `<br><span class="ds-hint">${hint}</span>` : ""}</span></label>`;
+const val = id => $(id).value.trim(), numval = id => { const s = val(id).replace(",", "."); return s === "" ? null : Number(s); };
+const on = (id, fn) => { const e = $(id); if (e) e.onclick = () => fn(e); };
+
+// ------------------------------------------------------------------ sign-in
+const codeInput = id => input(id, "", 'inputmode="numeric" autocomplete="one-time-code" maxlength="7"');
+function loginCard() {
+  const a = D.auth;
+  if (a.state === "ok") return "";
+  if (a.state === "code") return card("Code eingeben", `<p>${esc(a.text)}.</p><div class="wo-grid">${field("Code mit 6 Ziffern", codeInput("l-code"))}</div>
+    <div class="wo-btns"><button class="ds-btn" id="l-send">Bestätigen</button><button class="ds-btn off" id="l-new">Neuen Code anfordern</button><button class="ds-btn off" id="l-out">Abbrechen</button></div>`);
+  return card("Bei Apple anmelden", `${a.text ? `<div class="wo-warn">${esc(a.text)}</div>` : ""}
+    <p>Für iPhone, Watch, iPad, Mac und AirPods. Danach fragt Apple nach einem Code.</p>
+    <div class="wo-grid">${field("Apple-Account", input("l-user", a.user, 'type="text" autocomplete="username"'))}${field("Passwort", input("l-pw", "", 'type="password" autocomplete="current-password"'))}</div>
+    ${check("l-keep", a.stored, "Passwort auf dem LoxBerry speichern", "Es liegt dann lesbar in einer geschützten Datei. Ohne Speichern verlangt Apple nach einem Neustart eher eine neue Anmeldung.")}
+    <div class="wo-btns"><button class="ds-btn" id="l-go">Anmelden</button></div>
+    <p class="ds-hint">Die Anmeldung geht direkt vom LoxBerry an Apple. Apple bietet dafür keine offizielle Schnittstelle an; ändert Apple etwas, kann das Plugin ausfallen. Rufst du diese Seite ohne https auf, ist das Passwort in deinem Heimnetz mitlesbar.</p>`);
+}
+function bindLogin() {
+  on("l-go", b => run(b, "login", { user: val("l-user"), password: $("l-pw").value, remember: $("l-keep").checked }, "Apple hat geantwortet"));
+  on("l-send", b => run(b, "code", { code: val("l-code") }, "Angemeldet"));
+  on("l-new", b => run(b, "new_code", {}, "Neuer Code angefordert"));
+  on("l-out", b => run(b, "logout", {}, "Abgebrochen"));
+}
+
+// ------------------------------------------------------------------ overview
+const placeOf = d => { const v = d.values; return v.home ? "Zu Hause" : v.zone > 0 ? esc(v.zone_name) : v.zone === 0 ? "Unterwegs" : !d.loc ? "Keine Position" : d.near ? "Nahe " + esc(d.near) : D.config.zones.length ? "Position ungenau" : "Keine Zone"; };
+const addressOf = d => d.address && !(d.values.zone > 0) ? (d.values.accuracy > 100 ? "etwa " : "") + esc(d.address) : "";
+// devices by person, those without one last
+function byPerson(list, of) {
+  const g = new Map();
+  list.forEach(d => { const p = (of || (x => x.person))(d) || ""; if (!g.has(p)) g.set(p, []); g.get(p).push(d); });
+  return [...g].sort((a, b) => !a[0] - !b[0] || a[0].localeCompare(b[0], "de"));
+}
+const personName = p => p ? esc(p) : "Ohne Person";
+function lead() {
+  const act = D.devices.filter(d => d.enabled);
+  if (D.auth.state !== "ok" && !act.some(d => d.src === "tag")) return D.auth.state === "code" ? "Apple wartet auf den Code" : "Noch nicht bei Apple angemeldet";
+  if (!act.length) return "Noch kein Gerät ausgewählt";
+  if (!D.config.zones.length) return "Dein Zuhause fehlt noch";
+  const known = D.config.presence.filter(r => r.key in D.present);
+  if (known.length) {
+    const here = known.filter(r => D.present[r.key]).map(r => esc(r.name));
+    return !here.length ? "Niemand zu Hause" : here.length === known.length && here.length > 1 ? "Alle zu Hause" : here.length > 3 ? `${here.length} von ${known.length} zu Hause` : `${here.length > 1 ? here.slice(0, -1).join(", ") + " und " + here[here.length - 1] : here[0]} ${here.length > 1 ? "sind" : "ist"} zu Hause`;
+  }
+  const home = act.filter(d => d.values.home === 1).length, away = act.filter(d => d.values.home === 0);
+  if (!home && !away.length) return "Noch keine Positionen";
+  return !away.length ? "Alles zu Hause" : away.length === 1 ? `${esc(away[0].name)} ist ${away[0].values.zone > 0 ? "in der Zone " + esc(away[0].values.zone_name) : "unterwegs"}` : `${home} zu Hause, ${away.length} nicht`;
+}
+function overview() {
+  const act = D.devices.filter(d => d.enabled);
+  let s = `<h1 class="wo-lead">${lead()}</h1>`;
+  if (D.error) s += `<div class="wo-warn" style="margin-top:12px">${esc(D.error)}. Das Plugin versucht es von selbst weiter; die letzten Werte bleiben stehen.</div>`;
+  if (D.tags.error) s += `<div class="wo-warn" style="margin-top:12px">Tags: ${esc(D.tags.error)}</div>`;
+  const lost = !D.devices.length && D.backups.find(b => b.devices);
+  if (lost) s += card("Einstellungen aus dem Backup?", `<p>Es ist kein Gerät eingetragen. Im letzten Backup vom ${esc(when(lost.ts))} stehen ${contents(lost)}.</p><div class="wo-btns"><button class="ds-btn" data-back="${esc(lost.name)}">Backup zurückholen</button></div>`);
+  s += loginCard();
+  if (D.auth.state === "ok" && !act.length) s += card("Nächster Schritt", `<p>Wähle die Geräte aus, die nach Loxone sollen.</p><div class="wo-btns"><a class="ds-btn" href="index.php?tab=devices">Geräte auswählen</a></div>`);
+  else if (act.length && !D.config.zones.length) s += card("Nächster Schritt", `<p>Lege dein Zuhause fest. Erst dann gibt es „zu Hause“ und die Entfernung.</p><div class="wo-btns"><a class="ds-btn" href="index.php?tab=map&amp;zone=new">Zuhause festlegen</a></div>`);
+  const tile = d => {
+    const v = d.values, l = d.loc;
+    const info = [v.distance !== undefined && !v.home ? `${km(v.distance)} entfernt` : "", l ? ago(v.age) : "", l ? `auf ${num(v.accuracy)}\u00a0m genau` : ""].filter(Boolean).join(" · ");
+    const akku = v.battery === undefined ? "" : `Akku ${d.src === "tag" ? "etwa " : ""}${v.battery}\u00a0%${v.charging ? ", lädt" : ""}`;
+    return `<section class="ds-card"><h2 class="ds-title">${esc(d.name)}</h2><div class="wo-place">${placeOf(d)}</div>${l ? `<a href="index.php?tab=map&amp;device=${esc(d.key)}">${addressOf(d) || "Auf der Karte zeigen"}</a>` : ""}<div class="ds-label">${info}${akku ? "<br>" + akku : ""}</div>
+      ${d.sound ? `<div class="wo-btns"><button class="ds-btn off" data-sound="${esc(d.key)}">Ton abspielen</button></div>` : ""}</section>`;
+  };
+  if (act.length && D.config.presence.length) s += `<div class="wo-here">${D.config.presence.map(r => `<a href="index.php?tab=presence" class="${D.present[r.key] ? "yes" : ""}"><b>${esc(r.name)}</b> ${presentText(r)}</a>`).join("")}</div>`;
+  const people = byPerson(act);
+  s += people.map(([p, list]) => (people.length > 1 || p ? `<h2 class="wo-person">${personName(p)}</h2>` : "") + `<div class="wo-devs">${list.map(tile).join("")}</div>`).join("");
+  if (act.length) s += `<div class="wo-btns" style="margin-top:20px"><button class="ds-btn" id="o-poll">Jetzt abfragen</button><span class="ds-label">${D.polled ? "Letzte Abfrage " + ago(Math.floor((D.now - D.polled) / 60)) : ""}</span></div>`;
+  root.innerHTML = s;
+  bindLogin();
+  on("o-poll", b => run(b, "poll"));
+  root.querySelectorAll("[data-back]").forEach(autoBack);
+  root.querySelectorAll("[data-sound]").forEach(b => { b.onclick = () => run(b, "sound", { key: b.dataset.sound }); });
+}
+
+// ------------------------------------------------------------------ map
+// The map is built once and only its content changes, so section and zoom stay as the user left them
+let M = null, E = null;                       // map, zone being edited
+const located = () => D.devices.filter(d => d.enabled && d.loc);
+const showPerson = p => {
+  const b = L.latLngBounds(located().filter(d => d.person === p).map(d => [d.loc.lat, d.loc.lon]));
+  if (b.isValid()) M.map.fitBounds(b, { padding: [70, 70], maxZoom: 17 });
+};
+const showAll = () => {
+  const b = L.latLngBounds([]);
+  located().forEach(d => b.extend([d.loc.lat, d.loc.lon]));
+  D.config.zones.forEach(z => b.extend(L.latLng(z.lat, z.lon).toBounds(2 * z.radius)));
+  if (b.isValid()) M.map.fitBounds(b, { padding: [50, 50], maxZoom: 17 });
+};
+function showDevice(key) {
+  const d = located().find(x => x.key === key);
+  if (d) M.map.setView([d.loc.lat, d.loc.lon], 17);
+}
+function pins() {
+  M.pins.clearLayers();
+  // devices lying on top of each other share one label, otherwise only the last one would be readable
+  const groups = [];
+  located().forEach(d => {
+    const p = M.map.latLngToLayerPoint([d.loc.lat, d.loc.lon]), g = groups.find(x => x.p.distanceTo(p) < 44);
+    if (g) g.list.push(d); else groups.push({ p, list: [d] });
+  });
+  groups.forEach(g => {
+    const d = g.list[0], people = byPerson(g.list);
+    const names = people.flatMap(([p, l]) => p ? [esc(p) + (l.length > 1 ? ` (${l.length})` : g.list.length === 1 ? ": " + esc(d.name) : "")] : l.map(x => esc(x.name)));
+    const text = names.slice(0, 3).join(", ") + (names.length > 3 ? ` +${names.length - 3}` : "");
+    const icon = L.divIcon({ className: "wo-pin", iconSize: [0, 0], html: `<span><i class="${g.list.every(x => x.values.home) ? "home" : ""}"></i>${text}</span>` });
+    const rows = people.map(([p, l]) => (p ? `<div class="wo-pop">${esc(p)}</div>` : "") + l.map(x => `<b>${esc(x.name)}</b><br>${[placeOf(x), addressOf(x)].filter(Boolean).join(", ")}<br>${ago(x.values.age)}, auf ${num(x.values.accuracy)}\u00a0m genau`).join("<br>")).join("<br>");
+    L.marker([d.loc.lat, d.loc.lon], { icon, title: g.list.map(x => x.name).join(", ") }).bindPopup(rows, { offset: [0, -30], maxHeight: 260 }).addTo(M.pins);
+  });
+}
+const circleOf = (z, home, more) => L.circle([z.lat, z.lon], Object.assign({ radius: z.radius, color: home ? "#0e7c82" : "#4a5480", weight: 2, fillOpacity: .1 }, more));
+function drawAreas() {
+  M.areas.clearLayers();
+  D.config.zones.forEach((z, i) => {
+    if (E && E.id === z.id) return;
+    circleOf(z, !i).bindTooltip(esc(z.name), { permanent: true, direction: "bottom", className: "wo-zone" })
+      .on("click", e => { if (!E) { L.DomEvent.stopPropagation(e); editZone(z.id); } }).addTo(M.areas);
+  });
+  located().forEach(d => L.circle([d.loc.lat, d.loc.lon], { radius: d.loc.acc, color: "#0b1433", weight: 1, dashArray: "4 4", fillOpacity: .05, interactive: false }).addTo(M.areas));
+}
+const clampRadius = v => Math.min(20000, Math.max(50, Math.round(v / 10) * 10));
+// id 0: a new zone in the middle of the map
+function editZone(id) {
+  const zs = D.config.zones, i = zs.findIndex(z => z.id === id), c = M.map.getCenter();
+  if (i < 0 && zs.length >= 12) return toast("Höchstens 12 Zonen", true);
+  E = i < 0 ? { id: 0, name: zs.length ? "" : "Zuhause", lat: c.lat, lon: c.lng, radius: 150 } : Object.assign({}, zs[i]);
+  const home = i === 0 || !zs.length, src = located();
+  dirty = true;
+  M.map.closePopup();
+  drawAreas();
+  $("m-tools").hidden = true;
+  $("m-edit").innerHTML = card(i < 0 ? (home ? "Zuhause festlegen" : "Neue Zone") : "Zone ändern", `<p class="ds-label">Tippe auf die Karte oder ziehe den Mittelpunkt. Mit dem weißen Punkt am Rand änderst du die Größe.</p>
+    <div class="wo-grid">${field("Name", input("e-name", E.name, 'maxlength="30" placeholder="z. B. Arbeit"'))}${field("Radius in m", input("e-rad", E.radius, 'type="number" min="50" max="20000" step="10"'))}
+    ${src.length ? field("Position übernehmen von", `<select class="ds-input" id="e-from"><option value="">Gerät wählen</option>${src.map(d => `<option value="${esc(d.key)}">${esc(d.name)} (${ago(d.values.age)})</option>`).join("")}</select>`) : ""}</div>
+    <div class="wo-btns"><button class="ds-btn" id="e-save">Speichern</button><button class="ds-btn off" id="e-stop">Abbrechen</button>${i > 0 || (i === 0 && zs.length === 1) ? `<button class="ds-btn off" id="e-del">Löschen</button>` : ""}</div>
+    ${i === 0 && zs.length > 1 ? `<p class="ds-hint">Dein Zuhause lässt sich verschieben, aber nicht löschen, solange es andere Zonen gibt. Sonst würde die nächste Zone zum Zuhause.</p>` : ""}`);
+  const icon = (cls, size) => L.divIcon({ className: "wo-grip " + cls, iconSize: [size, size] });
+  const ring = circleOf(E, home, { dashArray: "8 6", interactive: false }).addTo(M.edit);
+  const mid = L.marker([E.lat, E.lon], { draggable: true, icon: icon("mid", 30), title: "Zone verschieben", zIndexOffset: 1000 }).addTo(M.edit);
+  const edge = L.marker([E.lat, E.lon], { draggable: true, icon: icon("edge", 24), title: "Größe ändern", zIndexOffset: 1000 }).addTo(M.edit);
+  // zoomed out the two grips would lie on top of each other
+  const small = () => { const m = M.map, a = m.latLngToLayerPoint([E.lat, E.lon]), b = m.latLngToLayerPoint([E.lat, L.latLng(E.lat, E.lon).toBounds(2 * E.radius).getEast()]); return b.x - a.x < 36; };
+  const place = grip => {
+    ring.setLatLng([E.lat, E.lon]).setRadius(E.radius);
+    mid.setLatLng([E.lat, E.lon]);
+    if (!grip) edge.setLatLng([E.lat, L.latLng(E.lat, E.lon).toBounds(2 * E.radius).getEast()]);
+    edge.setOpacity(small() ? 0 : 1);
+    edge.getElement().style.pointerEvents = small() ? "none" : "";
+  };
+  const move = p => { p = p.wrap(); E.lat = Number(p.lat.toFixed(6)); E.lon = Number(p.lng.toFixed(6)); place(); };
+  const closer = () => { if (small()) { const b = L.latLng(E.lat, E.lon).toBounds(2 * E.radius); M.map.setView([E.lat, E.lon], Math.min(17, M.map.getZoom() + 4, M.map.getBoundsZoom(b, false, [120, 120]))); } };
+  M.move = p => { move(p); closer(); };
+  M.place = place;
+  mid.on("drag", () => move(mid.getLatLng()));
+  mid.on("dragend", closer);
+  edge.on("drag", () => { E.radius = clampRadius(M.map.distance([E.lat, E.lon], edge.getLatLng())); $("e-rad").value = E.radius; place(true); });
+  edge.on("dragend", () => place());
+  $("e-rad").oninput = () => { const v = numval("e-rad"); if (v >= 50 && v <= 20000) { E.radius = v; place(); } };
+  if ($("e-from")) $("e-from").onchange = () => { const d = located().find(x => x.key === $("e-from").value); if (d) { move(L.latLng(d.loc.lat, d.loc.lon)); fit(); } };
+  const fit = () => M.map.fitBounds(L.latLng(E.lat, E.lon).toBounds(2 * E.radius), { padding: [60, 60], maxZoom: 17 });
+  move(L.latLng(E.lat, E.lon));
+  if (i >= 0) fit();
+  on("e-stop", stopEdit);
+  on("e-save", b => {
+    const name = val("e-name"), radius = numval("e-rad");
+    if (!name) { $("e-name").focus(); return toast("Gib der Zone einen Namen", true); }
+    if (!(radius >= 50 && radius <= 20000)) return toast("Der Radius muss zwischen 50 und 20000 m liegen", true);
+    storeZone(b, list => {
+      const z = { id: E.id, name, lat: E.lat, lon: E.lon, radius }, at = list.findIndex(x => x.id === z.id);
+      if (at < 0) list.push(Object.assign(z, { id: 0 })); else list[at] = z;
+    }, "Zone gespeichert");
+  });
+  on("e-del", b => { if (confirm(`Zone „${E.name}“ löschen?${home ? "\n\nOhne Zuhause meldet das Plugin nicht mehr, wer zu Hause ist." : "\n\nIhre Nummer in Loxone fällt damit weg."}`)) storeZone(b, list => { const at = list.findIndex(x => x.id === E.id); if (at >= 0) list.splice(at, 1); }, "Zone gelöscht"); });
+}
+// works on the zones as they are stored now, not on those from when the page was opened
+async function storeZone(b, change, text) {
+  b.disabled = true;
+  const now = await api("get");
+  if (now.ok) {
+    const list = now.config.zones;
+    change(list);
+    if ((await api("save_zones", { zones: list })).ok) { stopEdit(); toast(text); await load(); return; }
+  } else toast("Der Dienst antwortet nicht. Es wurde nichts geändert", true);
+  b.disabled = false;
+}
+function stopEdit() {
+  E = null; M.move = M.place = null; dirty = false;
+  M.edit.clearLayers();
+  $("m-edit").innerHTML = ""; $("m-tools").hidden = false;
+  drawAreas();
+}
+function map() {
+  if (typeof L === "undefined") {
+    const fail = () => { root.innerHTML = `<div class="wo-warn">Die Karte konnte nicht geladen werden. Lade die Seite neu.</div>`; };
+    if (map.tried) return fail();
+    map.tried = true;                              // the connection may have broken off: once more
+    const t = document.createElement("script");
+    t.src = "leaflet.js"; t.onload = map; t.onerror = fail;
+    document.head.append(t);
+    return;
+  }
+  const first = !M || !M.el.isConnected;
+  if (first) {
+    root.innerHTML = `<h1 class="wo-lead" id="m-lead"></h1><div class="wo-map" id="m-map"></div><div id="m-edit"></div><div class="wo-btns" id="m-tools" style="margin-top:12px"><button class="ds-btn" id="m-all">Alles zeigen</button><button class="ds-btn off" id="m-new">Zone hinzufügen</button><button class="ds-btn off" id="m-poll">Jetzt abfragen</button></div><div id="m-list"></div>
+      <p class="ds-hint" style="margin-top:12px">Der Kreis um ein Gerät zeigt, wie ungenau die Ortung ist. Die Kartenbilder kommen von OpenStreetMap; der Dienst sieht dadurch, welchen Ausschnitt du ansiehst, aber keine Gerätenamen.</p>`;
+    M = { el: $("m-map"), map: L.map("m-map", { zoomSnap: 0.5 }).setView([47.6, 13.8], 7), pins: L.layerGroup(), areas: L.layerGroup(), edit: L.layerGroup() };
+    E = null;
+    M.map.attributionControl.setPrefix("Leaflet");
+    L.tileLayer("https://tile.openstreetmap.org/{z}/{x}/{y}.png", { maxZoom: 19, attribution: "© OpenStreetMap-Mitwirkende" })
+      .on("tileerror", () => { if (!M.warned) { M.warned = true; toast("Kartenbilder nicht erreichbar. Hat dieses Gerät Internet?", true); } }).addTo(M.map);
+    M.areas.addTo(M.map); M.edit.addTo(M.map); M.pins.addTo(M.map);
+    M.map.on("zoomend", () => { pins(); if (M.place) M.place(); });
+    M.map.on("click", e => { if (M.move) M.move(e.latlng); });
+    on("m-new", () => editZone(0));
+    on("m-all", showAll);
+    on("m-poll", b => run(b, "poll"));
+  }
+  $("m-lead").innerHTML = lead();
+  drawAreas();
+  if (first) { showAll(); const k = new URLSearchParams(location.search).get("device"); if (k) showDevice(k); if (new URLSearchParams(location.search).get("zone") === "new") editZone(0); }
+  pins();
+  const act = D.devices.filter(d => d.enabled), more = D.found.length;
+  const row = d => `<div class="ds-row"><div class="ds-row-main"><div class="ds-row-name">${esc(d.name)}</div><div class="ds-label">${d.loc ? `${[placeOf(d), addressOf(d)].filter(Boolean).join(" · ")} · ${ago(d.values.age)}${d.values.distance !== undefined && !d.values.home ? ` · ${km(d.values.distance)} entfernt` : ""}` : "Noch keine Position"}</div></div>${d.loc ? `<button class="ds-btn off" data-show="${esc(d.key)}">Zeigen</button>` : ""}</div>`;
+  const zoneRows = D.config.zones.map((z, i) => `<div class="ds-row"><div class="ds-row-main"><div class="ds-row-name">${esc(z.name)}</div><div class="ds-label">${i ? "" : "Zuhause · "}Nr. ${z.id} · Radius ${num(z.radius)}\u00a0m</div></div><button class="ds-btn off" data-zone="${z.id}">Ändern</button></div>`).join("");
+  $("m-list").innerHTML = card("Zonen", zoneRows || `<p class="ds-label">Noch keine Zone. Die erste ist dein Zuhause.</p>`) + byPerson(act).map(([p, list]) => card("", `<div class="wo-head"><h2 class="ds-title">${personName(p)}</h2>${list.filter(d => d.loc).length > 1 ? `<button class="ds-btn off" data-person="${esc(p)}">Alle zeigen</button>` : ""}</div>` + list.map(row).join(""))).join("")
+    + (more || !act.length ? `<p class="ds-label" style="margin-top:12px">${more ? `${more} ${more === 1 ? "weiteres Gerät" : "weitere Geräte"} im Apple-Account nicht ausgewählt.` : "Noch kein Gerät ausgewählt."} <a href="index.php?tab=devices">Geräte auswählen</a></p>` : "");
+  root.querySelectorAll("[data-zone]").forEach(b => { b.onclick = () => { if (E) stopEdit(); editZone(Number(b.dataset.zone)); M.el.scrollIntoView({ block: "start" }); }; });
+  root.querySelectorAll("[data-person]").forEach(b => { b.onclick = () => { showPerson(b.dataset.person); M.el.scrollIntoView({ block: "center" }); }; });
+  root.querySelectorAll("[data-show]").forEach(b => { b.onclick = () => { showDevice(b.dataset.show); M.el.scrollIntoView({ block: "center" }); }; });
+}
+
+// ------------------------------------------------------------------ presence
+const presentText = r => !(r.key in D.present) ? "offen" : D.present[r.key] ? "zu Hause" : "nicht zu Hause";
+const newRule = (name, devices) => ({ key: "", name, mode: "any", count: 2, devices });
+let R = null;
+function presence() {
+  if (!R || !dirty) R = D.config.presence.map(r => Object.assign({}, r, { devices: [...r.devices], count: r.mode === "count" ? r.count : 2 }));
+  const act = D.devices.filter(d => d.enabled);
+  // an old iPhone in a drawer would keep the person at home for ever
+  const carried = d => /iphone|watch/i.test((d.match || [])[1] || "") && d.loc && d.values.age < 1440;
+  const missing = byPerson(act.filter(carried)).filter(([p]) => p && !R.some(r => r.name === p));
+  const box = (r, i, d) => `<label class="ds-check"><input type="checkbox" data-dev="${i}" value="${esc(d.key)}" ${r.devices.includes(d.key) ? "checked" : ""}><span>${esc(d.name)}<br><span class="ds-hint">${placeOf(d)}</span></span></label>`;
+  // devices of the person first, the others can be opened
+  const boxes = (r, i) => {
+    const near = act.filter(d => r.devices.includes(d.key) || d.person && d.person === r.name), rest = act.filter(d => !near.includes(d));
+    const groups = byPerson(rest).map(([p, l]) => `<h4 class="wo-person">${personName(p)}</h4><div class="wo-grid">${l.map(d => box(r, i, d)).join("")}</div>`).join("");
+    return `<div class="wo-grid">${near.map(d => box(r, i, d)).join("")}</div>` + (!rest.length ? "" : near.length ? `<details><summary>Weitere Geräte (${rest.length})</summary>${groups}</details>` : groups);
+  };
+  root.innerHTML = `<h1 class="wo-lead">Anwesenheit</h1>` + card("", `<p>Verknüpfe hier die Geräte einer Person. Loxone bekommt je Person einen Wert, dazu „Jemand zu Hause“.</p>
+    ${!D.config.zones.length ? `<div class="wo-warn">Dein Zuhause fehlt noch. <a href="index.php?tab=map&amp;zone=new">Zuhause festlegen</a></div>` : ""}${act.length ? "" : `<div class="wo-warn">Noch kein Gerät ausgewählt. <a href="index.php?tab=devices">Geräte auswählen</a></div>`}
+    <div class="wo-btns">${missing.length ? `<button class="ds-btn ${R.length ? "off" : ""}" id="r-people">${missing.length === 1 ? esc(missing[0][0]) + " anlegen" : missing.length + " Personen anlegen"}</button>` : ""}${act.length ? `<button class="ds-btn off" id="r-add">Verknüpfung hinzufügen</button>` : ""}</div>
+    ${missing.length ? `<p class="ds-hint">Vorschlag mit iPhones und Watches, die sich in den letzten 24 Stunden gemeldet haben: ${missing.map(([p]) => esc(p)).join(", ")}. Gespeichert wird erst mit „Speichern“.</p>` : ""}`)
+    + R.map((r, i) => card("", `<div class="wo-head"><h2 class="ds-title">${esc(r.name) || "Neue Verknüpfung"}</h2><span class="ds-label">${r.key ? `Gerade: ${presentText(r)} · <code>presence/${esc(r.key)}</code>` : "noch nicht gespeichert"}</span></div>
+      <div class="wo-grid">${field("Name", input("r-name-" + i, r.name, 'maxlength="30" placeholder="z. B. Anna"'))}${field("Zu Hause, wenn", `<select class="ds-input" id="r-mode-${i}" data-mode="${i}">${[["any", "eines der Geräte zu Hause ist (oder)"], ["all", "alle Geräte zu Hause sind (und)"], ["count", "mindestens … Geräte zu Hause sind"]].map(([k, t]) => `<option value="${k}" ${k === r.mode ? "selected" : ""}>${t}</option>`).join("")}</select>`)}${r.mode === "count" ? field("Mindestens", input("r-count-" + i, r.count, 'type="number" min="1" max="40"')) : ""}</div>
+      ${boxes(r, i)}<div class="wo-btns"><button class="ds-btn off" data-rdel="${i}">Entfernen</button></div>`)).join("")
+    + (R.length || D.config.presence.length ? `<div class="wo-btns" style="margin-top:20px"><button class="ds-btn" id="r-save">Speichern</button></div>` : "")
+    + card("Oder und Und", `<ul><li><b>Oder</b> (iPhone oder Watch): zu Hause, sobald eines der Geräte da ist. Weg erst, wenn alle weg sind. Ein vergessenes Gerät hält die Person also auf „zu Hause“.</li><li><b>Und</b> (iPhone und Watch): zu Hause nur, wenn alle da sind. Weg, sobald eines weg ist.</li><li><b>Mindestens …:</b> zum Beispiel zwei von drei Geräten.</li><li>Fehlt die Position eines Geräts und hängt das Ergebnis davon ab, bleibt der letzte Wert stehen.</li></ul>`);
+  const read = () => R.forEach((r, i) => {
+    r.name = val("r-name-" + i); r.mode = $("r-mode-" + i).value; if ($("r-count-" + i)) r.count = numval("r-count-" + i);
+    r.devices = [...root.querySelectorAll(`[data-dev="${i}"]:checked`)].map(x => x.value);
+  });
+  const change = fn => () => { read(); fn(); dirty = true; presence(); };
+  on("r-people", change(() => missing.forEach(([p, l]) => R.push(newRule(p, l.map(d => d.key))))));
+  on("r-add", change(() => R.push(newRule("", []))));
+  root.querySelectorAll("[data-mode]").forEach(s => { s.onchange = change(() => { }); });
+  root.querySelectorAll("[data-rdel]").forEach(b => { b.onclick = change(() => R.splice(Number(b.dataset.rdel), 1)); });
+  on("r-save", async b => {
+    read();
+    if (R.some(r => !r.name)) return toast("Gib jeder Verknüpfung einen Namen", true);
+    b.disabled = true;
+    const r = await api("save_presence", { presence: R });
+    b.disabled = false;
+    if (r.ok) { R = null; dirty = false; toast("Gespeichert"); load(); }
+  });
+}
+
+// ------------------------------------------------------------------ devices
+function devices() {
+  const row = d => `<div class="ds-row"><span class="ds-dot ${d.enabled ? "" : "off"}"></span>
+    <div class="ds-row-main"><div class="wo-two">${field("Name", input("n-" + d.key, d.name, 'maxlength="40"'))}${field("Person", input("p-" + d.key, d.person, 'maxlength="40" list="wo-people" placeholder="Ohne Person"'))}</div><div class="ds-label">${d.src === "tag" ? "Tag" : esc([(d.match || [])[1], (d.match || [])[2]].filter(Boolean).join(", "))} · Kennung <code>${esc(d.key)}</code> · ${d.enabled ? "aktiv" : "aus"}</div></div>
+    <div class="wo-btns"><button class="ds-btn" data-save="${esc(d.key)}">Speichern</button><button class="ds-btn off" data-toggle="${esc(d.key)}">${d.enabled ? "Ausschalten" : "Einschalten"}</button><button class="ds-btn off" data-del="${esc(d.key)}">Entfernen</button></div></div>`;
+  const grouped = (list, fn) => { const g = byPerson(list); return g.map(([p, l]) => (g.length > 1 || p ? `<h3 class="wo-person">${personName(p)}</h3>` : "") + l.map(fn).join("")).join(""); };
+  const people = [...new Set([...D.devices, ...D.found].map(d => d.person).filter(Boolean))].sort((a, b) => a.localeCompare(b, "de"));
+  const rows = grouped(D.devices, row) + `<datalist id="wo-people">${people.map(p => `<option value="${esc(p)}">`).join("")}</datalist>`;
+  const found = grouped(D.found.map((f, i) => ({ ...f, i })), f => `<div class="ds-row"><div class="ds-row-main"><div class="ds-row-name">${esc(f.name)}</div><div class="ds-label">${esc([f.model, f.owner, f.status].filter(Boolean).join(" · "))}${f.located ? "" : " · ohne Position"}</div></div><button class="ds-btn" data-add="${f.i}">Übernehmen</button></div>`);
+  root.innerHTML = `<h1 class="wo-lead">Geräte</h1>` + (D.auth.state === "ok" ? "" : loginCard())
+    + card("Ausgewählt", D.devices.length ? rows + `<p class="ds-hint">Schreibst du bei mehreren Geräten dieselbe Person, stehen sie in Übersicht und Karte beisammen.</p>` : `<p class="ds-label">Noch nichts ausgewählt. Nur ausgewählte Geräte werden an Loxone gemeldet.</p>`)
+    + (D.auth.state === "ok" ? card("Im Apple-Account gefunden", (found || `<p class="ds-label">${D.polled ? "Keine weiteren Geräte." : "Die Liste wird gerade geladen …"}</p>`)
+      + `<p class="ds-hint">${D.config.family ? "Geräte der Familienfreigabe sind dabei. Übernimm sie nur, wenn die Person davon weiß und einverstanden ist." : "Geräte der Familie erscheinen, wenn du die Familienfreigabe in den Einstellungen einschaltest."}</p>`) : "")
+    + tagCard();
+  bindLogin();
+  bindTags();
+  const get = k => D.devices.find(d => d.key === k);
+  root.querySelectorAll("[data-save]").forEach(b => { b.onclick = () => run(b, "save_device", { key: b.dataset.save, name: val("n-" + b.dataset.save), person: val("p-" + b.dataset.save), enabled: get(b.dataset.save).enabled }); });
+  root.querySelectorAll("[data-toggle]").forEach(b => { b.onclick = () => run(b, "save_device", { key: b.dataset.toggle, name: val("n-" + b.dataset.toggle), person: val("p-" + b.dataset.toggle), enabled: !get(b.dataset.toggle).enabled }); });
+  root.querySelectorAll("[data-add]").forEach(b => { b.onclick = () => run(b, "add_device", { id: D.found[b.dataset.add].id }, "Übernommen"); });
+  root.querySelectorAll("[data-del]").forEach(b => { b.onclick = () => { const d = get(b.dataset.del); if (confirm(`${d.name} entfernen?${d.src === "tag" ? "\n\nDer Schlüssel des Tags wird gelöscht. Bewahre die Schlüsseldatei auf, falls du ihn wieder eintragen willst." : ""}`)) run(b, "delete_device", { key: d.key }, "Entfernt"); }; });
+}
+function tagCard() {
+  const t = D.tags;
+  let s = `<p>AirTags und andere Objekte liefert Apple nur verschlüsselt. Das Plugin braucht deshalb für jeden Tag seine Schlüsseldatei. Wie du dazu kommst und wann es nicht geht, steht in der <a href="index.php?tab=help">Hilfe</a>.</p>`;
+  if (!t.installed) return card("AirTags und Objekte", s + `<div class="wo-warn">Der Teil für Tags ist nicht installiert. Starte unter „Einstellungen“ die Einrichtung.</div>`);
+  s += `<div class="wo-grid">${field("Schlüsseldatei", `<input class="ds-input" type="file" id="t-file" accept=".json,.plist,.txt,.key">`, "JSON von FindMy.py, entschlüsselte plist, devices.json von macless-haystack oder Textdatei mit dem privaten Schlüssel")}${field("Name", input("t-name", "", 'maxlength="40" placeholder="z. B. Schlüsselbund"'))}${field("Person", input("t-person", "", 'maxlength="40" list="wo-people" placeholder="Ohne Person"'))}</div>
+    <div class="wo-btns"><button class="ds-btn" id="t-add">Tag hinzufügen</button></div>`;
+  if (t.state === "ok") s += `<div class="wo-btns"><span class="ds-label">Für Tags angemeldet${t.polled ? ", letzte Abfrage " + ago(Math.floor((D.now - t.polled) / 60)) : ""}.</span><button class="ds-btn off" id="t-out">Tags abmelden</button></div>`;
+  else if (t.state === "code") s += `<h3 style="margin:0">Code für Tags</h3><div class="wo-grid">${field("Code erhalten über", `<select class="ds-input" id="t-way">${(t.ways || []).map((w, i) => `<option value="${i}" ${i === tagWay ? "selected" : ""}>${esc(w)}</option>`).join("")}</select>`)}${field("Code mit 6 Ziffern", codeInput("t-code"))}</div>
+    <div class="wo-btns"><button class="ds-btn off" id="t-req">Code anfordern</button><button class="ds-btn" id="t-send">Bestätigen</button><button class="ds-btn off" id="t-out">Abbrechen</button></div>`;
+  else if (D.devices.some(d => d.src === "tag")) s += `<h3 style="margin:0">Anmeldung für Tags</h3>${t.text ? `<div class="wo-warn">${esc(t.text)}</div>` : ""}
+    <div class="wo-warn"><b>Achtung:</b> Für Tags muss das Passwort dauerhaft lesbar auf dem LoxBerry liegen (geschützte Datei). Nimm dafür besser einen zweiten Apple-Account, der schon einmal auf einem Apple-Gerät angemeldet war. Der Tag muss nicht zu diesem Account gehören, der Schlüssel reicht.</div>
+    <div class="wo-grid">${field("Apple-Account", input("t-user", "", 'autocomplete="off"'))}${field("Passwort", input("t-pw", "", 'type="password" autocomplete="off"'))}</div>
+    <div class="wo-btns"><button class="ds-btn" id="t-go">Für Tags anmelden</button></div><p class="ds-hint">Bei der ersten Anmeldung lädt das Plugin rund 2 MB Programmteile von Apple. Der Account zeigt danach ein zusätzliches Gerät.</p>`;
+  return card("AirTags und Objekte", s);
+}
+function bindTags() {
+  on("t-add", async b => {
+    const f = $("t-file").files[0];
+    if (!f) return toast("Wähle zuerst die Schlüsseldatei", true);
+    if (f.size > 512 * 1024) return toast("Die Datei ist zu groß für einen Schlüssel", true);
+    const data = await new Promise(ok => { const r = new FileReader(); r.onload = () => ok(String(r.result).split(",")[1] || ""); r.readAsDataURL(f); });
+    run(b, "tag_import", { data, name: val("t-name"), person: val("t-person") }, "Tag hinzugefügt");
+  });
+  on("t-go", b => run(b, "tag_login", { user: val("t-user"), password: $("t-pw").value }, "Apple hat geantwortet"));
+  on("t-req", b => { tagWay = Number($("t-way").value); run(b, "tag_request", { way: tagWay }, "Code angefordert"); });
+  on("t-send", b => run(b, "tag_code", { way: Number($("t-way").value), code: val("t-code") }, "Für Tags angemeldet"));
+  on("t-out", b => run(b, "tag_logout", {}, "Abgemeldet"));
+}
+
+// ------------------------------------------------------------------ zones
+let Z = null;
+function zones() {
+  if (!Z) Z = D.config.zones.length ? D.config.zones.map(z => Object.assign({}, z)) : [{ id: 0, name: "Zuhause", lat: null, lon: null, radius: 150 }];
+  const src = D.devices.filter(d => d.loc);
+  root.innerHTML = `<h1 class="wo-lead">Zonen</h1>` + card("", `<p>Die erste Zone ist dein Zuhause. Weitere Zonen sind zum Beispiel Arbeit oder Schule; Loxone bekommt ihre Nummer. Einfacher geht es auf der <a href="index.php?tab=map">Karte</a>; hier trägst du genaue Koordinaten ein.</p>
+    ${Z.map((z, i) => `<div class="ds-row"><div class="ds-row-main wo-grid">${field(i ? "Name" : "Name (Zuhause)", input("z-name-" + i, z.name, 'maxlength="30"'))}${field("Breitengrad, Längengrad", input("z-pos-" + i, z.lat === null ? "" : `${z.lat}, ${z.lon}`, 'placeholder="48.20849, 16.37208"'))}${field("Radius in m", input("z-rad-" + i, z.radius, 'type="number" min="50" max="20000" step="10"'))}
+      ${src.length ? field("Position übernehmen von", `<select class="ds-input" data-from="${i}"><option value="">Gerät wählen</option>${src.map(d => `<option value="${esc(d.key)}">${esc(d.name)} (${ago(d.values.age)}, ${num(d.values.accuracy)}\u00a0m genau)</option>`).join("")}</select>`) : ""}</div>
+      <div class="ds-label">${z.id ? "Nr. " + z.id : "neu"}</div>${i ? `<button class="ds-btn off" data-zdel="${i}">Entfernen</button>` : ""}</div>`).join("")}
+    <div class="wo-btns"><button class="ds-btn" id="z-save">Speichern</button><button class="ds-btn off" id="z-add">Zone hinzufügen</button></div>
+    <p class="ds-hint">Koordinaten findest du auch in Karten-Apps. Unter 100 m Radius kommt es eher zu Fehlern, weil Ortungen im Haus oft um einige zehn Meter danebenliegen. „Verlassen“ gilt erst, wenn die Position samt Ungenauigkeit klar außerhalb liegt.</p>`);
+  const read = () => Z.forEach((z, i) => {
+    const m = val("z-pos-" + i).match(/^(-?\d+(?:\.\d+)?)\s*[,; ]\s*(-?\d+(?:\.\d+)?)$/);
+    z.name = val("z-name-" + i); z.lat = m ? Number(m[1]) : null; z.lon = m ? Number(m[2]) : null; z.radius = numval("z-rad-" + i);
+  });
+  root.querySelectorAll("[data-from]").forEach(s => { s.onchange = () => { const d = D.devices.find(x => x.key === s.value); if (d) $("z-pos-" + s.dataset.from).value = `${d.loc.lat.toFixed(6)}, ${d.loc.lon.toFixed(6)}`; }; });
+  root.querySelectorAll("[data-zdel]").forEach(b => { b.onclick = () => { read(); Z.splice(Number(b.dataset.zdel), 1); dirty = true; zones(); }; });
+  on("z-add", () => { read(); Z.push({ id: 0, name: "", lat: null, lon: null, radius: 150 }); dirty = true; zones(); });
+  on("z-save", async b => {
+    read();
+    if (Z.some(z => z.lat === null)) return toast("Position fehlt oder ist nicht lesbar. Beispiel: 48.20849, 16.37208", true);
+    b.disabled = true;
+    const r = await api("save_zones", { zones: Z });
+    b.disabled = false;
+    if (r.ok) { Z = null; dirty = false; toast("Gespeichert"); load(); }
+  });
+}
+
+// ------------------------------------------------------------------ Loxone
+const FIELDS = [["home", "1 = zu Hause, 0 = nicht zu Hause"], ["zone", "Nummer der Zone, 0 = unterwegs, -1 = unbekannt"], ["distance", "Entfernung von zu Hause in km"], ["battery", "Akku in %"], ["charging", "1 = lädt (nicht bei Tags)"], ["accuracy", "Genauigkeit in m"], ["age", "Alter der Position in min"], ["online", "1 = Gerät erreichbar (nicht bei Tags)"], ["zone_name", "Name der Zone, nur MQTT"], ["name", "Name des Geräts, nur MQTT"], ["lat", "Breitengrad, nur wenn eingeschaltet"], ["lon", "Längengrad, nur wenn eingeschaltet"]];
+function loxone() {
+  const c = D.config, p = esc(c.mqtt.prefix), k = esc((D.devices.find(d => d.enabled) || { key: "iphone" }).key), base = `${location.protocol}//${location.host}/plugins/${location.pathname.split("/").slice(-2)[0]}/trigger.php`;
+  root.innerHTML = `<h1 class="wo-lead">Loxone</h1>
+    ${card("Werte empfangen", `<p>Lade die passende Vorlage und importiere sie in Loxone Config als virtuellen UDP-Eingang. Sie enthält alle ausgewählten Geräte und die Personen aus „Anwesenheit“.</p>
+      <div class="wo-btns"><a class="ds-btn ${c.mqtt.enabled ? "" : "off"}" data-ajax="false" download href="ajax.php?action=template&amp;kind=mqtt">Vorlage für MQTT</a><a class="ds-btn ${c.udp.enabled ? "" : "off"}" data-ajax="false" download href="ajax.php?action=template&amp;kind=udp">Vorlage für UDP</a></div>
+      <p class="ds-label">MQTT ${c.mqtt.enabled ? (D.mqtt.connected ? "ist verbunden" : "ist getrennt. " + esc(D.mqtt.error)) : "ist aus"}, UDP ${c.udp.enabled ? (D.udp_error ? "meldet: " + esc(D.udp_error) : "ist an") : "ist aus"}. Beim MQTT-Gateway von LoxBerry 4 musst du <code>${p}/#</code> selbst als Abonnement eintragen.</p>
+      <div class="wo-scroll"><table><tr><th>MQTT-Thema</th><th>UDP</th><th>Bedeutung</th></tr>${FIELDS.map(f => `<tr><td><code>${p}/${k}/${f[0]}</code></td><td>${/name/.test(f[0]) ? "" : `<code>${k} ${f[0]}=</code>`}</td><td>${f[1]}</td></tr>`).join("")}
+      ${D.config.presence.map(r => `<tr><td><code>${p}/presence/${esc(r.key)}</code></td><td><code>presence ${esc(r.key)}=</code></td><td>1 = ${esc(r.name)} ist zu Hause</td></tr>`).join("")}${D.config.presence.length ? `<tr><td><code>${p}/presence/anyone</code></td><td><code>presence anyone=</code></td><td>1 = jemand ist zu Hause, 0 = alle sind weg</td></tr>` : ""}
+      <tr><td><code>${p}/service/login</code></td><td><code>service login=</code></td><td>1 = neue Anmeldung nötig</td></tr><tr><td><code>${p}/service/error</code></td><td><code>service error=</code></td><td>1 = Apple antwortet nicht</td></tr></table></div>`)}
+    ${card("Befehle senden", `<p>Loxone kann eine Abfrage auslösen und ein Gerät klingeln lassen, zum Beispiel über einen Taster „Handy suchen“.</p>
+      <div class="wo-btns"><a class="ds-btn" data-ajax="false" download href="ajax.php?action=template&amp;kind=out">Vorlage für Befehle</a></div>
+      <p class="ds-label">Per HTTP:<br><code>${esc(base)}?key=${esc(c.trigger_key)}&amp;do=sound&amp;device=${k}</code><br><code>${esc(base)}?key=${esc(c.trigger_key)}&amp;do=refresh</code></p>
+      <p class="ds-label">Per MQTT: <code>${p}/${k}/cmd/sound</code> oder <code>${p}/${k}/cmd/refresh</code> mit dem Wert 1</p>`)}
+    ${card("Wofür es taugt", `<p>Die Werte kommen mit einigen Minuten Verzögerung. Gut für „Alle sind weg“, Heizungsabsenkung, Akku-Warnung und Handysuche. <b>Öffne damit keine Türen oder Tore und schalte keine Alarmanlage unscharf.</b></p>`)}`;
+}
+
+// ------------------------------------------------------------------ settings
+function settings() {
+  const c = D.config, a = D.auth;
+  root.innerHTML = `<h1 class="wo-lead">Einstellungen</h1>
+    ${card("Abfrage", `<div class="wo-grid">${field("Abstand für Apple-Geräte in min", input("s-int", c.interval, 'type="number" min="2" max="240"'))}${field("Abstand für Tags in min", input("s-tag", c.tag_interval, 'type="number" min="15" max="720"'))}</div>
+      ${check("s-loc", c.locate, "Geräte bei jeder Abfrage neu orten", "Genauer und aktueller, kostet auf den Geräten etwas Akku. Ohne Haken kommt die letzte Position, die Apple kennt.")}
+      ${check("s-fam", c.family, "Geräte der Familienfreigabe anzeigen", "Übernimm Geräte anderer nur mit deren Einverständnis.")}
+      ${check("s-co", c.coords, "Genaue Koordinaten an Loxone und MQTT senden", "Ohne Haken gehen nur Zone und Entfernung hinaus. Den MQTT-Broker können auch andere Plugins mitlesen.")}
+      ${check("s-ad", c.address, "Anschrift anzeigen", "Für Geräte außerhalb der Zonen. Dafür schickt der LoxBerry deren Position an OpenStreetMap, ohne Namen von Gerät oder Person. Die Anschrift steht nur im Plugin, nicht in Loxone.")}`)}
+    ${card("Übertragung", `${check("s-mq", c.mqtt.enabled, "MQTT")}<div class="wo-grid">${field("MQTT-Thema", input("s-pre", c.mqtt.prefix))}</div>
+      ${check("s-udp", c.udp.enabled, "UDP direkt an den Miniserver")}<div class="wo-grid">${field("Miniserver", `<select class="ds-input" id="s-ms">${Object.keys(MINISERVERS).map(n => `<option value="${esc(n)}" ${n === c.udp.ms ? "selected" : ""}>${esc(MINISERVERS[n])}</option>`).join("")}</select>`)}${field("UDP-Port", input("s-port", c.udp.port, 'type="number" min="1024" max="65535"'))}</div>
+      <div class="wo-btns"><button class="ds-btn" id="s-save">Speichern</button></div>`)}
+    ${card("Apple-Account", a.state === "ok" ? `<p>Angemeldet als ${esc(a.user)}. Das Passwort ist ${a.stored ? "gespeichert" : "nicht gespeichert"}.</p><div class="wo-btns"><button class="ds-btn off" id="s-out">Abmelden</button></div>` : `<p>Nicht angemeldet.</p><div class="wo-btns"><a class="ds-btn" href="index.php">Zur Anmeldung</a></div>`)}
+    ${backupCard()}
+    ${serviceCard()}`;
+  bindBackup();
+  on("s-save", b => run(b, "save_settings", { interval: numval("s-int"), tag_interval: numval("s-tag"), locate: $("s-loc").checked, family: $("s-fam").checked, coords: $("s-co").checked, address: $("s-ad").checked, mqtt: { enabled: $("s-mq").checked, prefix: val("s-pre") }, udp: { enabled: $("s-udp").checked, ms: $("s-ms").value, port: numval("s-port") } }));
+  on("s-out", b => { if (confirm("Bei Apple abmelden? Die Sitzung und ein gespeichertes Passwort werden gelöscht, die Geräteauswahl bleibt.")) run(b, "logout", {}, "Abgemeldet"); });
+  bindService();
+}
+const when = ts => new Date(ts * 1000).toLocaleString("de-AT", { dateStyle: "short", timeStyle: "short" });
+const plural = (n, one, many) => `${n} ${n === 1 ? one : many}`;
+const contents = b => `${plural(b.devices, "Gerät", "Geräte")}, ${plural(b.zones, "Zone", "Zonen")}`;
+let hints = [];
+function backupCard() {
+  return card("Sicherung", `${hints.length ? `<div class="wo-warn">${hints.map(esc).join("<br>")}</div>` : ""}<p>Sichert alle Einstellungen in eine Datei auf deinem Gerät: Geräte, Personen, Anwesenheit, Zonen und Übertragung. Anmeldung und Passwort bei Apple sind nie enthalten.</p>
+    ${check("b-keys", false, "Schlüssel der Tags und Schlüssel für Loxone mitsichern", "Sie stehen lesbar in der Datei. Wer sie hat, kann deine Tags orten.")}
+    <p class="ds-hint">Die Datei enthält Namen und die Lage deiner Zonen. Bewahre sie sicher auf.</p>
+    <div class="wo-btns"><button class="ds-btn" id="b-save">Sicherung herunterladen</button><button class="ds-btn off" id="b-pick">Sicherung einspielen</button>${D.undo ? '<button class="ds-btn off" id="b-undo">Einspielen rückgängig</button>' : ""}<input type="file" id="b-file" accept=".json,application/json" hidden></div>
+    <h3 style="margin:8px 0 0">Automatische Backups am LoxBerry</h3><p class="ds-label">Vor jedem Update legt das Plugin selbst ein Backup an und behält die letzten fünf. Sie enthalten auch die Schlüssel und bleiben auf dem LoxBerry.</p>
+    ${D.backups.map(b => `<div class="ds-row"><div class="ds-row-main"><div class="ds-row-name">${esc(when(b.ts))}</div><div class="ds-label">${b.version ? "Version " + esc(b.version) + " · " : ""}${contents(b)}</div></div><button class="ds-btn off" data-back="${esc(b.name)}">Zurückholen</button></div>`).join("") || `<p class="ds-label">Noch keines vorhanden. Das erste entsteht beim nächsten Update.</p>`}
+    ${D.backups.length ? `<div class="wo-btns"><button class="ds-btn off" id="b-clear">Alle Backups löschen</button></div>` : ""}`);
+}
+const REPLACE = "\n\nDie jetzigen Einstellungen werden ersetzt. Das lässt sich 7 Tage lang rückgängig machen.";
+async function bringBack(btn, action, data, text) {
+  btn.disabled = true;
+  const r = await api(action, data);
+  btn.disabled = false;
+  if (!r.ok) return;
+  hints = r.hints || []; dirty = false; Z = null;
+  toast(text);
+  await load();
+}
+const autoBack = b => { b.onclick = () => { const x = D.backups.find(y => y.name === b.dataset.back); if (confirm(`Backup vom ${when(x.ts)} zurückholen?\n\n${contents(x)}${REPLACE}`)) bringBack(b, "auto_restore", { name: x.name }, "Backup zurückgeholt"); }; };
+function bindBackup() {
+  root.querySelectorAll("[data-back]").forEach(autoBack);
+  on("b-save", async b => {
+    b.disabled = true;
+    const r = await api("backup", { keys: $("b-keys").checked });
+    b.disabled = false;
+    if (!r.ok) return;
+    const d = new Date(r.backup.ts * 1000), two = n => String(n).padStart(2, "0"), a = document.createElement("a");
+    a.href = URL.createObjectURL(new Blob([JSON.stringify(r.backup)], { type: "application/json" }));
+    a.download = `WoIst_Sicherung_${d.getFullYear()}-${two(d.getMonth() + 1)}-${two(d.getDate())}.json`;
+    document.body.append(a); a.click(); a.remove();
+    setTimeout(() => URL.revokeObjectURL(a.href), 10000);
+  });
+  on("b-pick", () => { $("b-file").value = ""; $("b-file").click(); });
+  $("b-file").onchange = async () => {
+    const f = $("b-file").files[0];
+    if (!f) return;
+    if (f.size > 1e6) return toast("Die Datei ist zu groß für eine Sicherung dieses Plugins", true);
+    let x = null;
+    try { x = JSON.parse(await f.text()); } catch (e) { /* answered below */ }
+    if (!x || x.type !== "woist-sicherung" || !x.config) return toast("Das ist keine Sicherung dieses Plugins", true);
+    const n = k => Array.isArray(x.config[k]) ? x.config[k].length : 0;
+    if (confirm(`Sicherung vom ${when(x.ts)} einspielen?\n\n${contents({ devices: n("devices"), zones: n("zones") })}${REPLACE}`)) bringBack($("b-pick"), "restore", { backup: x }, "Sicherung eingespielt");
+  };
+  on("b-undo", b => { if (confirm("Einstellungen von vor dem Einspielen wiederherstellen?")) bringBack(b, "restore_undo", {}, "Frühere Einstellungen gelten wieder"); });
+  on("b-clear", b => { if (confirm("Alle automatischen Backups endgültig löschen? Das lässt sich nicht rückgängig machen. Das nächste Update legt wieder eines an.")) run(b, "auto_clear", {}, "Backups gelöscht"); });
+}
+const serviceCard = () => card("Dienst", `<p class="ds-label">${D.version ? "Version " + esc(D.version) + ", läuft" : D.stopped ? "angehalten" : "läuft nicht"}</p><div class="wo-btns"><button class="ds-btn off" id="v-re">Dienst neu starten</button>${D.version ? '<button class="ds-btn off" id="v-stop">Dienst anhalten</button>' : ""}<button class="ds-btn off" id="v-setup">Einrichtung starten</button><button class="ds-btn off" id="v-log">Protokoll</button><button class="ds-btn off" id="v-slog">Protokoll der Einrichtung</button></div><pre class="wo-log" id="v-out" hidden></pre>`);
+function bindService() {
+  on("v-re", b => run(b, "service", { what: "restart" }, "Dienst gestartet"));
+  on("v-stop", b => run(b, "service", { what: "stop" }, "Dienst angehalten"));
+  on("v-setup", b => run(b, "setup", {}, "Einrichtung gestartet"));
+  const show = name => async () => { const r = await api("log", { name }), o = $("v-out"); if (r.ok) { o.hidden = false; o.textContent = r.log || "(leer)"; o.scrollTop = o.scrollHeight; } };
+  on("v-log", show("")); on("v-slog", show("setup"));
+}
+
+// ------------------------------------------------------------------ help
+async function help() {
+  const r = await fetch("hilfe.html");
+  root.innerHTML = r.ok ? await r.text() : "Hilfe nicht gefunden";
+}
+
+async function load() {
+  D = await api("get");
+  if (!D.ok) {
+    const text = D.updating ? "Das Plugin wird gerade aktualisiert" : D.setup_running ? "Die Einrichtung läuft" : D.installed === false ? "Die Einrichtung fehlt noch" : D.stopped ? "Der Dienst ist angehalten" : "Der Dienst läuft nicht";
+    root.innerHTML = `<h1 class="wo-lead">${text}</h1>` + (D.updating ? "" : serviceCard());
+    bindService();
+    return;
+  }
+  ({ overview, map, presence, devices, zones, loxone, settings })[TAB]();
+}
+if (TAB === "help") help();
+else {
+  load();
+  // refreshes by itself, but never while somebody is typing or reading a log
+  setInterval(() => { const f = document.activeElement, o = $("v-out"); if (!dirty && !document.hidden && !(f && root.contains(f) && /INPUT|SELECT/.test(f.tagName)) && !(o && !o.hidden)) load(); }, 15000);
+}
