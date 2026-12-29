@@ -36,7 +36,7 @@ import udp  # noqa: E402
 import wifi  # noqa: E402
 from cloud import Cloud, NeedCode, NeedLogin, Temporary  # noqa: E402
 
-VERSION = "0.5.1"
+VERSION = "0.6.0"
 FOLDER = os.path.basename(BINDIR)
 LBHOME = os.environ.get("LBHOMEDIR") or os.path.abspath(os.path.join(BINDIR, "..", "..", ".."))
 CFG_FILE = os.path.join(LBHOME, "config", "plugins", FOLDER, "woist.json")
@@ -55,6 +55,7 @@ VENV_PY = os.path.join(VENV, "bin", "python")
 
 FULL_S = 300                 # everything is sent again this often
 PULSE_S = 2                    # length of the impulse for arrived and left
+COMING_S = 300               # pause while somebody is on the way home, so that the arrival time is of use
 SETTLE_S = 20                # the devices need a moment to answer a request for their position
 REFRESH_PAUSE_S, SOUND_PAUSE_S = 60, 10
 MAX_BACKOFF = 6
@@ -66,7 +67,7 @@ FIELDS = ("home", "zone", "distance", "battery", "charging", "battery_low", "wif
 LABELS = {"home": "zu Hause", "zone": "Zone-Nr. (0 = unterwegs, -1 = unbekannt)", "distance": "Entfernung in km", "battery": "Akku in %", "charging": "lädt", "battery_low": "Akku-Warnung", "wifi": "im WLAN",
           "accuracy": "Genauigkeit in m", "age": "Alter der Position in min", "online": "erreichbar", "lat": "Breitengrad", "lon": "Längengrad"}
 DEFAULTS = {
-    "interval": 10, "locate": True, "family": False, "coords": False, "address": False, "places": True, "tag_interval": 30, "trigger_key": "", "silent_h": 3, "journal": 30,
+    "interval": 10, "locate": True, "family": False, "coords": False, "address": False, "places": True, "tag_interval": 30, "trigger_key": "", "silent_h": 3, "empty": 10, "journal": 30,
     "saver": {"enabled": True, "home": 30, "night": 60, "from": "23:00", "to": "06:00"},
     "battery": {"enabled": True, "below": 20, "from": "20:00", "to": "23:00"},
     "mqtt": {"enabled": True, "prefix": "woist"},
@@ -258,6 +259,8 @@ class Service:
             self.cfg["trigger_key"] = os.urandom(12).hex()
             write_json(CFG_FILE, self.cfg)
         self.cloud, self.tags = cloud or Cloud(SESSION_DIR), tags or tagmod.Tags(TAG_DIR)
+        if hasattr(self.tags, "forget_password"):
+            self.tags.forget_password()
         st = read_json(STATE_FILE, {}) or {}
         self.state = st.get("devices") if isinstance(st.get("devices"), dict) else {}
         self.present = st["presence"] if isinstance(st.get("presence"), dict) else {}
@@ -268,6 +271,9 @@ class Service:
                 a.update(state="login", text="Bitte melde dich neu an")
         self.error, self.tag_error, self.found, self.polled, self.tag_polled = "", "", [], 0, 0
         self.account = read_json(ACCOUNT_FILE, {}) or {}
+        if "password" in self.account:                        # up to version 0.5.1 it could be stored
+            self.account = {"user": self.account.get("user", "")}
+            write_json(ACCOUNT_FILE, self.account)
         self.lock, self.cloud_lock, self.tag_lock = threading.RLock(), threading.Lock(), threading.Lock()
         self.wake, self.tag_wake = threading.Event(), threading.Event()
         self.running, self.fails, self.tag_fails, self.asked, self.sounded = True, 0, 0, 0, {}
@@ -277,6 +283,7 @@ class Service:
         self.places = [p for p in read_json(PLACES_FILE, []) or [] if isinstance(p, dict)]
         self.journal = [r for r in read_json(JOURNAL_FILE, []) or [] if isinstance(r, dict)]
         self.at, self.pulses = st["at"] if isinstance(st.get("at"), dict) else {}, set()        # zone of each person, impulses that are on
+        self.house = st["house"] if isinstance(st.get("house"), dict) else {}                  # did the last one leave?
         self.projects, self.project_lock = {}, threading.Lock()
         self.pending = None                                   # account of a sign-in that still waits for its code
 
@@ -284,7 +291,7 @@ class Service:
 
     def save_state(self):
         with self.lock:
-            write_json(STATE_FILE, {"auth": self.auth, "tag_auth": self.tag_auth, "devices": self.state, "presence": self.present, "at": self.at, "wifi_ip": self.wifi_ip})
+            write_json(STATE_FILE, {"auth": self.auth, "tag_auth": self.tag_auth, "devices": self.state, "presence": self.present, "at": self.at, "house": self.house, "wifi_ip": self.wifi_ip})
 
     def set_auth(self, state, text="", tags=False, quiet=False):
         with self.lock:
@@ -438,13 +445,26 @@ class Service:
         if not new:
             return
         on = {"presence/%s/zone%d/%s" % (k, z, "arrived" if come else "left") for k, z, _, come in new}
+        self.pulse(on)
+        if self.cfg["journal"]:
+            self.journal += [{"ts": int(time.time()), "who": k, "zone": z, "name": name, "come": come} for k, z, name, come in new]
+            self.save_journal()
+
+    def first_and_last(self, there):
+        """impulse when the last one has left the house for a while, and when the first one comes back"""
+        was = self.house
+        self.house, event = presence.house(was, there.get("anyone"), int(time.time()), self.cfg["empty"] * 60)
+        if self.house != was:
+            self.save_state()
+        if event:
+            log("INFO", "Erster kommt" if event == "first" else "Letzter ist gegangen")
+            self.pulse({"presence/anyone/" + event})
+
+    def pulse(self, on):
         self.pulses |= on
         t = threading.Timer(PULSE_S, self.pulse_off, (on,))
         t.daemon = True
         t.start()
-        if self.cfg["journal"]:
-            self.journal += [{"ts": int(time.time()), "who": k, "zone": z, "name": name, "come": come} for k, z, name, come in new]
-            self.save_journal()
 
     def pulse_off(self, on):
         with self.lock:
@@ -466,12 +486,19 @@ class Service:
             self.save_journal()
         return {}
 
-    def comings(self):
-        """who is on the way home: {link: 1 or 0}"""
+    def etas(self):
+        """minutes until the arrival at home: {link: 0 at home, NOT_COMING not on the way}, "anyone": the next one"""
         with self.lock:
             now, there, fresh, on = time.time(), self.presences(), max(1200, 90 * self.away_pause()), {d["key"] for d in self.cfg["devices"] if d["enabled"]}
-            way = lambda s: not s.get("silent") and presence.coming(s.get("trail", []), now, fresh)  # noqa: E731
-            return {r["key"]: int(there[r["key"]] == 0 and any(way(self.state.get(k) or {}) for k in r["devices"] if k in on)) for r in self.cfg["presence"] if r["key"] in there}
+            way = lambda s: presence.NOT_COMING if s.get("silent") else presence.eta(s.get("trail", []), now, fresh)  # noqa: E731
+            out = {r["key"]: 0 if there[r["key"]] else min([presence.NOT_COMING] + [way(self.state.get(k) or {}) for k in r["devices"] if k in on]) for r in self.cfg["presence"] if r["key"] in there}
+            if "anyone" in there:
+                out["anyone"] = min(out.values())
+            return out
+
+    def comings(self):
+        """who is on the way home: {link: 1 or 0}"""
+        return {k: int(0 < v < presence.NOT_COMING) for k, v in self.etas().items() if k != "anyone"}
 
     def all_home(self):
         with self.lock:
@@ -489,8 +516,10 @@ class Service:
                 return base * min(MAX_BACKOFF, 1 + self.fails)
             if self.followed():
                 return TRACK_S
+            if any(self.comings().values()):
+                return min(base, COMING_S)
             if c["enabled"] and now_within(c):
-                return base if any(self.comings().values()) else max(base, c["night"] * 60)
+                return max(base, c["night"] * 60)
             return max(base, c["home"] * 60) if c["enabled"] and self.all_home() else base
 
     # -------------------------------------------------------------- following a device for a while
@@ -547,9 +576,13 @@ class Service:
                     out.update(("%s/%s" % (d["key"], k), v) for k, v in self.values(d).items())
             there = self.presences()
             self.moves(there)
+            self.first_and_last(there)
             out.update(("presence/" + k, v) for k, v in there.items())
             out.update((t, int(t in self.pulses)) for r in self.cfg["presence"] for z in self.cfg["zones"] for w in ("arrived", "left") for t in ["presence/%s/zone%d/%s" % (r["key"], z["id"], w)])
             out.update(("presence/%s/coming" % k, v) for k, v in self.comings().items())
+            out.update(("presence/%s/eta" % k, v) for k, v in self.etas().items())
+            if self.cfg["presence"]:
+                out.update((t, int(t in self.pulses)) for t in ("presence/anyone/first", "presence/anyone/last"))
             out["service/login"] = int(self.auth["state"] in ("login", "code") or self.tag_auth["state"] in ("login", "code"))
             out["service/error"] = int(bool(self.error or self.tag_error))
             new = {k: v for k, v in out.items() if full or self.sent.get(k) != v}
@@ -557,7 +590,7 @@ class Service:
             c, m = self.cfg["udp"], self.mqtt
         if m:
             for k, v in new.items():
-                m.publish(k, v, not re.search(r"/zone\d+/", k))        # an impulse must not come again from the broker
+                m.publish(k, v, not re.search(r"/zone\d+/|^presence/anyone/(first|last)$", k))        # an impulse must not come again from the broker
         nums = [("%s=%s" % (k.replace("/", " "), v)).encode() for k, v in new.items() if isinstance(v, (int, float))]
         if c["enabled"] and nums:
             err = udp.send(udp.target_host(LBHOME, c["ms"]), c["port"], nums)[1]
@@ -638,7 +671,7 @@ class Service:
         if self.auth["state"] == "ok":
             with self.cloud_lock:
                 try:
-                    self.cloud.start(self.account.get("user", ""), self.account.get("password"), self.cfg["family"])
+                    self.cloud.start(self.account.get("user", ""), None, self.cfg["family"])
                 except NeedCode as e:
                     self.set_auth("code", str(e))
                 except NeedLogin as e:
@@ -896,9 +929,9 @@ class Service:
                              "sound": next((f["sound"] for f in self.found if f["id"] == d["ref"]), False)})
             known = {d["ref"] for d in self.cfg["devices"]}
             return {"now": int(time.time()), "version": VERSION, "config": {k: v for k, v in self.cfg.items() if k != "devices"}, "devices": rows,
-                    "present": self.presences(), "at": self.at, "coming": self.comings(), "pause": self.pause() // 60, "all_home": self.all_home(), "wifi_error": self.wifi_error,
+                    "present": self.presences(), "at": self.at, "coming": self.comings(), "eta": self.etas(), "pause": self.pause() // 60, "all_home": self.all_home(), "wifi_error": self.wifi_error,
                     "places": [{"id": p["id"], "lat": p["lat"], "lon": p["lon"], "days": len(p["days"]), "ago": datetime.date.today().toordinal() - max(p["days"]), "address": p.get("addr", "") if self.cfg["address"] else ""} for p in places.suggested(self.places, self.cfg["zones"])] if self.cfg["places"] else [], "found": [{k: f[k] for k in ("id", "name", "model", "owner", "person", "status")} | {"located": bool(f["loc"]), "old": f["id"] in old} for f in self.found if f["id"] not in known],
-                    "auth": dict(self.auth, user=self.account.get("user", ""), stored=bool(self.account.get("password"))), "error": self.error, "polled": self.polled,
+                    "auth": dict(self.auth, user=self.account.get("user", "")), "error": self.error, "polled": self.polled,
                     "backups": backup.listed(BACKUP_DIR), "undo": bool(self.before()),
                     "tags": dict(self.tag_auth, installed=tagmod.installed(), error=self.tag_error, polled=self.tag_polled),
                     "mqtt": {"connected": bool(self.mqtt and self.mqtt.connected), "error": self.mqtt.error if self.mqtt else ""}, "udp_error": self.udp_error}
@@ -921,7 +954,7 @@ class Service:
     def op_login(self, q):
         user, pw = self.credentials(q)
         with self.cloud_lock:
-            self.pending = {"user": user, "password": pw if q.get("remember") is True else ""}
+            self.pending = {"user": user}          # the password only stays in memory
             try:
                 self.cloud.start(user, pw, self.cfg["family"], fresh=True)
             except NeedCode as e:
@@ -1117,6 +1150,7 @@ class Service:
         for k in ("locate", "family", "coords", "address", "places"):
             new[k] = q.get(k) is True
         new["silent_h"] = int(num_in(dict({"silent_h": new["silent_h"]}, **q), "silent_h", 0, 48, "Verstummte Geräte"))
+        new["empty"] = int(num_in(dict({"empty": new["empty"]}, **q), "empty", 0, 120, "Wartezeit, bis das Haus leer ist"))
         new["journal"] = int(num_in(dict({"journal": new["journal"]}, **q), "journal", 0, 365, "Protokoll"))
         for k, nums in (("saver", (("home", 2, 240, "Abstand, wenn alle zu Hause sind"), ("night", 2, 240, "Abstand nachts"))), ("battery", (("below", 5, 80, "Akku-Warnung"),))):
             if isinstance(q.get(k), dict):
@@ -1188,11 +1222,13 @@ class Service:
             gone = [r["key"] for r in old["presence"] if mqtt_changed or r["key"] not in {x["key"] for x in new["presence"]}]
             if old["presence"] and (mqtt_changed or not new["presence"]):
                 gone.append("anyone")
-            self.forget("presence", gone + [k + "/coming" for k in gone if k != "anyone"])
+            self.forget("presence", gone + [k + "/coming" for k in gone if k != "anyone"] + [k + "/eta" for k in gone])
             rule = lambda c: {r["key"]: (r["mode"], r["count"], r["devices"]) for r in c["presence"]}  # noqa: E731
             self.present = {k: v for k, v in self.present.items() if rule(old).get(k) == rule(new).get(k)}      # another rule starts afresh
             where = lambda c: [(z["id"], z["lat"], z["lon"], z["radius"]) for z in c["zones"]]  # noqa: E731
             self.at = {k: v for k, v in self.at.items() if rule(old).get(k) == rule(new).get(k) and where(old) == where(new)}        # neither is that an arrival
+            if rule(old) != rule(new) or where(old)[:1] != where(new)[:1]:
+                self.house = {}
             self.cfg = new
             self.save()
             if self.journal or os.path.exists(JOURNAL_FILE):
@@ -1223,7 +1259,7 @@ class Service:
         with self.cloud_lock:
             self.found = []
             try:
-                self.cloud.start(self.account.get("user", ""), self.account.get("password"), self.cfg["family"])
+                self.cloud.start(self.account.get("user", ""), None, self.cfg["family"])
             except NeedCode as e:
                 self.set_auth("code", str(e))
             except NeedLogin as e:
@@ -1519,10 +1555,10 @@ def template(cfg, kind, base=""):
     rows = [("%s %s" % (d["name"], t), d["key"], k) for d in devices for k, t in LABELS.items() if (cfg["coords"] or k not in ("lat", "lon")) and not (d["src"] == "tag" and k in ("charging", "online"))
             and (k != "wifi" or d.get("wifi")) and (k != "battery_low" or cfg["battery"]["enabled"] and carried(d))]
     if cfg["presence"]:
-        rows = [("%s anwesend" % r["name"], "presence", r["key"]) for r in cfg["presence"]] + [("Jemand zu Hause", "presence", "anyone")] + [("%s kommt heim" % r["name"], "presence", r["key"] + ("/" if mqtt else " ") + "coming") for r in cfg["presence"]] + [("%s: %s %s" % (r["name"], z["name"], t), "presence", ("/" if mqtt else " ").join((r["key"], "zone%d" % z["id"], w))) for r in cfg["presence"] for z in cfg["zones"] for w, t in (("arrived", "angekommen"), ("left", "verlassen"))] + rows
+        rows = [("%s anwesend" % r["name"], "presence", r["key"]) for r in cfg["presence"]] + [("Jemand zu Hause", "presence", "anyone")] + [(t, "presence", "anyone" + ("/" if mqtt else " ") + k) for t, k in (("Letzter geht", "last"), ("Erster kommt", "first"), ("Nächste Ankunft in min", "eta"))] + [("%s Ankunft in min" % r["name"], "presence", r["key"] + ("/" if mqtt else " ") + "eta") for r in cfg["presence"]] + [("%s kommt heim" % r["name"], "presence", r["key"] + ("/" if mqtt else " ") + "coming") for r in cfg["presence"]] + [("%s: %s %s" % (r["name"], z["name"], t), "presence", ("/" if mqtt else " ").join((r["key"], "zone%d" % z["id"], w))) for r in cfg["presence"] for z in cfg["zones"] for w, t in (("arrived", "angekommen"), ("left", "verlassen"))] + rows
     for title, a, b in rows + [("Wo ist? Anmeldung nötig", "service", "login"), ("Wo ist? Fehler", "service", "error")]:
         check = "MQTT:\\i%s/%s/%s=\\i\\v" % (cfg["mqtt"]["prefix"], a, b) if mqtt else "%s %s=\\v" % (a, b)
-        x.append('\t<VirtualInUdpCmd Title=%s Comment="" Address="" Check=%s Signed="true" Analog="true" SourceValLow="0" DestValLow="0" SourceValHigh="100" DestValHigh="100" DefVal="0" MinVal="-2147483648" MaxVal="2147483647"/>' % (q(title), q(check)))
+        x.append('\t<VirtualInUdpCmd Title=%s Comment="" Address="" Check=%s Signed="true" Analog="true" SourceValLow="0" DestValLow="0" SourceValHigh="100" DestValHigh="100" DefVal="%d" MinVal="-2147483648" MaxVal="2147483647"/>' % (q(title), q(check), presence.NOT_COMING if re.search("[/ ]eta$", b) else 0))
     return "\r\n".join(x + ["</VirtualInUdp>", ""])
 
 

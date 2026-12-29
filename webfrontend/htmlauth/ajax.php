@@ -31,6 +31,9 @@ if (wo_updating()) out(array('ok' => false, 'updating' => true, 'error' => 'Das 
 $flag = LBPLOGDIR . '/setup.running';
 $setup = file_exists($flag) && time() - filemtime($flag) < 1800;
 
+// passwords and tag keys only over an encrypted connection
+if (in_array($q['action'], array('login', 'tag_login', 'tag_import'), true) && !wo_secure()) fail('Nur über https. Öffne diese Seite mit https://');
+
 switch ($q['action']) {
 case 'get':
     $a = wo_ask($q, 20);

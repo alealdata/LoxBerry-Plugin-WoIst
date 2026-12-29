@@ -26,7 +26,8 @@ lassen. Eine Karte zeigt alle Geräte und Zonen. AirTags und Eigenbau-Tags gehen
 
 - Apple bietet keine offizielle Schnittstelle. Das Plugin nutzt den Webzugang von iCloud; er kann sich jederzeit ändern.
 - Die Werte kommen mit Minuten Verzögerung. Nicht für Türen, Tore oder Alarmanlagen verwenden.
-- AirTags: Schlüssel lassen sich laut FindMy.py nur auf einem Mac exportieren, unter macOS 26 derzeit gar nicht. Einzelheiten in der Hilfe.
+- AirTags gehen nur mit einer Schlüsseldatei, die du selbst exportieren musst. Einzelheiten in der Hilfe.
+- Passwörter speichert das Plugin nicht und nimmt sie nur über https an.
 - Updates meldet oder installiert die Plugin-Verwaltung von LoxBerry, je nach Einstellung.
 - Standorte sind personenbezogene Daten. Geräte anderer nur mit deren Einverständnis aufnehmen.
 

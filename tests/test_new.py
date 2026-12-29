@@ -272,11 +272,59 @@ class New(test_woist.Base):
         self.go(self.a, 9000)
         self.s.publish()
         self.assertEqual((self.s.comings(), self.s.sent["presence/anna/coming"]), ({"anna": 1}, 1))
+        self.assertEqual((self.s.sent["presence/anna/eta"], self.s.sent["presence/anyone/eta"], self.ask("get")["eta"]["anna"]), (9, 9, 9), "9 km with 11 km in 10 min")
+        for kind, text in (("udp", 'Check="presence anna eta=\\v"'), ("mqtt", "presence/anyone/eta="), ("udp", "presence anyone last="), ("mqtt", "presence/anyone/first=")):
+            self.assertIn(text, self.ask("template", kind=kind)["xml"])
+        self.assertEqual(self.ask("template", kind="udp")["xml"].count('DefVal="999"'), 2)
         self.s.cfg["saver"].update(ALWAYS)
-        self.assertEqual(self.s.pause(), 600, "coming home at night: normal pause")
+        self.assertEqual(self.s.pause(), 300, "coming home, also at night: more often")
         self.st(self.a)["loc"]["ts"] -= 60
         self.go(self.a, 0)
         self.assertEqual((self.s.comings(), "trail" in self.st(self.a)), ({"anna": 0}, False))
+        self.assertEqual(self.s.etas(), {"anna": 0, "anyone": 0})
+
+    def test_eta(self):
+        e = lambda *m, age=0, step=600: presence.eta([[i * step, x] for i, x in enumerate(m)], (len(m) - 1) * step + age, 1200)  # noqa: E731
+        self.assertEqual([e(20000, 14000), e(20000, 14000, age=300), e(20000, 19500), e(), e(3000, 200, age=900)], [24, 19, 999, 999, 1])
+        self.assertEqual(e(40000, 40000, 20000, 10000), 7, "waiting before the start does not count")
+        self.assertEqual(e(20000, 10000, 10000), 20, "a break: the average since the start")
+        self.assertEqual(e(40000, 39000, 38000, 37000, 28000, 19000, 10000), 12, "only the last half hour")
+        self.assertLessEqual(e(900000, 700000, step=2600), 998)
+
+    def test_house(self):
+        h, s, log = presence.house, {}, []
+        for now, anyone in ((0, 1), (60, 0), (300, 0), (400, 1), (500, 0), (900, None), (1099, 0), (1100, 0), (1200, 0), (1300, None), (1400, 1), (1500, 1)):
+            s, event = h(s, anyone, now, 600)
+            log += [(now, event)] if event else []
+        self.assertEqual(log, [(1100, "last"), (1400, "first")])
+        self.assertEqual(h({}, 0, 5, 600), ({"empty": True, "since": None}, None), "the first answer is no event")
+        self.assertEqual(h({"empty": False, "since": None}, 0, 5, 0)[1], "last", "without waiting")
+
+    def test_house_service(self):
+        self.link("any", self.a["key"])
+        on = lambda: sorted(t for t, v in self.s.sent.items() if t.startswith("presence/anyone/") and v == 1)  # noqa: E731
+        self.s.publish()
+        self.go(self.a, 5000)
+        self.s.publish()
+        self.assertEqual((on(), self.s.house["empty"]), ([], False))
+        self.s.house["since"] -= 601
+        self.s.publish()
+        self.assertEqual(on(), ["presence/anyone/last"])
+        s = woist.Service(fake.FakeCloud(), fake.FakeTags())
+        s.publish()
+        self.assertEqual((s.house["empty"], s.pulses), (True, set()), "a restart is no departure")
+        self.ask("save_presence", presence=self.s.cfg["presence"])
+        self.assertTrue(self.s.house["empty"], "saving without a change keeps it")
+        self.st(self.a)["loc"]["ts"] -= 60
+        self.go(self.a, 0)
+        self.s.publish()
+        self.assertIn("presence/anyone/first", on())
+        self.ask("save_settings", interval=5, tag_interval=30, empty=0)
+        self.assertEqual(self.s.cfg["empty"], 0)
+        self.ask("save_settings", False, interval=5, tag_interval=30, empty=500)
+        self.ask("save_presence", presence=[])
+        self.s.publish()
+        self.assertEqual((self.s.house, [k for k in self.s.sent if k.startswith("presence")]), ({}, []))
 
     def test_battery(self):
         low = lambda: self.s.values(self.a).get("battery_low")  # noqa: E731

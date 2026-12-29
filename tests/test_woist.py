@@ -86,9 +86,13 @@ class Flow(Base):
         self.ask("code", False, code="111111")
         self.assertEqual(self.s.auth["state"], "code")
         self.ask("code", code="123456")
-        self.assertEqual(woist.read_json(woist.ACCOUNT_FILE), {"user": "test@example.com", "password": ""})
+        self.assertEqual(woist.read_json(woist.ACCOUNT_FILE), {"user": "test@example.com"})
         self.login(remember=True)
-        self.assertEqual(woist.read_json(woist.ACCOUNT_FILE)["password"], "richtig")
+        self.assertEqual(woist.read_json(woist.ACCOUNT_FILE), {"user": "test@example.com"}, "the password is never stored, not even on request")
+        woist.write_json(woist.ACCOUNT_FILE, {"user": "test@example.com", "password": "richtig"})      # as version 0.5.1 could store it
+        self.assertEqual(fake.service().account, {"user": "test@example.com"})
+        with open(woist.ACCOUNT_FILE, encoding="utf-8") as f:
+            self.assertNotIn("richtig", f.read())
         self.assertNotIn("richtig", json.dumps(self.ask("get")), "the password never comes back")
         self.ask("logout")
         self.assertFalse(os.path.exists(woist.ACCOUNT_FILE))

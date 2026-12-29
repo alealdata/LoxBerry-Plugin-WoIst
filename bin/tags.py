@@ -109,10 +109,29 @@ class Tags:
         self.file, self.libs = os.path.join(folder, "account.json"), os.path.join(folder, "anisette.bin")
 
     def _save(self):
+        """the session, never the password: it only stays in memory until the service ends"""
+        d = self.acc.to_json()
+        if d.get("account"):
+            d = dict(d, account=dict(d["account"], password=None))
         tmp = self.file + ".tmp"
         with open(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w", encoding="utf-8") as f:
-            json.dump(self.acc.to_json(), f)
+            json.dump(d, f)
         os.replace(tmp, self.file)
+
+    def forget_password(self):
+        """up to version 0.5.1 the password lay in the file"""
+        try:
+            with open(self.file, encoding="utf-8") as f:
+                d = json.load(f)
+            if not (d.get("account") or {}).get("password"):
+                return False
+            d["account"]["password"] = None
+            with open(os.open(self.file + ".tmp", os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w", encoding="utf-8") as f:
+                json.dump(d, f)
+            os.replace(self.file + ".tmp", self.file)
+            return True
+        except (OSError, ValueError, AttributeError):
+            return False
 
     def signed_in(self):
         return os.path.exists(self.file)
@@ -167,6 +186,10 @@ class Tags:
         try:
             r = self.acc.fetch_location(tag)
             self._save()
+        except ValueError as e:                              # Apple wants a new login, and the password is not known any more
+            if "password" in str(e):
+                raise NeedLogin("Die Anmeldung für Tags ist abgelaufen") from None
+            raise explain(e) from None
         except Exception as e:  # noqa: BLE001
             raise explain(e) from None
         if not r:

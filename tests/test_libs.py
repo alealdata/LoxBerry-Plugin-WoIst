@@ -140,6 +140,29 @@ class Keys(unittest.TestCase):
         with self.assertRaises(cloud.NeedLogin):
             t.fetch(data)
 
+    def test_password_not_stored(self):
+        t = tags.Tags(tempfile.mkdtemp())
+        acc = findmy.AppleAccount(findmy.RemoteAnisetteProvider("http://localhost:1"))
+        d = acc.to_json()
+        d["account"].update(username="zwei@example.com", password="streng-geheim")
+        t.acc = findmy.AppleAccount.from_json(d)
+        t._save()
+        with open(t.file, encoding="utf-8") as f:
+            text = f.read()
+        self.assertNotIn("streng-geheim", text)
+        self.assertIn("zwei@example.com", text)
+        self.assertEqual(t.acc.to_json()["account"]["password"], "streng-geheim", "in memory it stays, to renew the session")
+        with open(t.file, "w", encoding="utf-8") as f:
+            json.dump(d, f)                                  # as version 0.5.1 stored it
+        self.assertTrue(t.forget_password())
+        with open(t.file, encoding="utf-8") as f:
+            self.assertEqual(json.load(f)["account"], dict(d["account"], password=None))
+        self.assertFalse(t.forget_password())
+        t.acc = mock.Mock()
+        t.acc.fetch_location.side_effect = ValueError("No username or password specified")
+        with self.assertRaises(cloud.NeedLogin):
+            t.fetch(tags.parse(plistlib.dumps(self.plist()))[0][1])
+
     def test_service(self):
         """import, sign-in, query and removal through the service"""
         s = fake.service()

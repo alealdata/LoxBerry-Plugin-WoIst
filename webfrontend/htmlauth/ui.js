@@ -38,21 +38,24 @@ const val = id => $(id).value.trim(), numval = id => { const s = val(id).replace
 const on = (id, fn) => { const e = $(id); if (e) e.onclick = () => fn(e); };
 
 // ------------------------------------------------------------------ sign-in
+const SECURE = location.protocol === "https:" || ["localhost", "127.0.0.1", "[::1]"].includes(location.hostname);
+const insecure = what => `<div class="wo-warn"><b>Diese Verbindung ist nicht verschlüsselt.</b> ${what} deshalb nur über https. Schalte es im LoxBerry unter „Webserver“ mit „Aktiviere HTTPS / SSL“ ein und öffne diese Seite dann mit https. Der Browser warnt beim ersten Mal, weil der LoxBerry sein Zertifikat selbst ausstellt.</div>
+    <div class="wo-btns"><a class="ds-btn" href="https://${esc(location.hostname)}${esc(location.pathname + location.search)}">Mit https öffnen</a></div>`;
 const codeInput = id => input(id, "", 'inputmode="numeric" autocomplete="one-time-code" maxlength="7"');
 function loginCard() {
   const a = D.auth;
   if (a.state === "ok") return "";
   if (a.state === "code") return card("Code eingeben", `<p>${esc(a.text)}.</p><div class="wo-grid">${field("Code mit 6 Ziffern", codeInput("l-code"))}</div>
     <div class="wo-btns"><button class="ds-btn" id="l-send">Bestätigen</button><button class="ds-btn off" id="l-new">Neuen Code anfordern</button><button class="ds-btn off" id="l-out">Abbrechen</button></div>`);
+  if (!SECURE) return card("Bei Apple anmelden", (a.text ? `<div class="wo-warn">${esc(a.text)}</div>` : "") + insecure("Dein Apple-Passwort nimmt das Plugin"));
   return card("Bei Apple anmelden", `${a.text ? `<div class="wo-warn">${esc(a.text)}</div>` : ""}
     <p>Für iPhone, Watch, iPad, Mac und AirPods. Danach fragt Apple nach einem Code.</p>
     <div class="wo-grid">${field("Apple-Account", input("l-user", a.user, 'type="text" autocomplete="username"'))}${field("Passwort", input("l-pw", "", 'type="password" autocomplete="current-password"'))}</div>
-    ${check("l-keep", a.stored, "Passwort auf dem LoxBerry speichern", "Es liegt dann lesbar in einer geschützten Datei. Ohne Speichern verlangt Apple nach einem Neustart eher eine neue Anmeldung.")}
     <div class="wo-btns"><button class="ds-btn" id="l-go">Anmelden</button></div>
-    <p class="ds-hint">Die Anmeldung geht direkt vom LoxBerry an Apple. Apple bietet dafür keine offizielle Schnittstelle an; ändert Apple etwas, kann das Plugin ausfallen. Rufst du diese Seite ohne https auf, ist das Passwort in deinem Heimnetz mitlesbar.</p>`);
+    <p class="ds-hint">Die Anmeldung geht direkt vom LoxBerry an Apple. Apple bietet dafür keine offizielle Schnittstelle an; ändert Apple etwas, kann das Plugin ausfallen. Das Passwort wird nicht gespeichert, es bleibt nur bis zum Neustart des Dienstes im Arbeitsspeicher.</p>`);
 }
 function bindLogin() {
-  on("l-go", b => run(b, "login", { user: val("l-user"), password: $("l-pw").value, remember: $("l-keep").checked }, "Apple hat geantwortet"));
+  on("l-go", b => run(b, "login", { user: val("l-user"), password: $("l-pw").value }, "Apple hat geantwortet"));
   on("l-send", b => run(b, "code", { code: val("l-code") }, "Angemeldet"));
   on("l-new", b => run(b, "new_code", {}, "Neuer Code angefordert"));
   on("l-out", b => run(b, "logout", {}, "Abgebrochen"));
@@ -323,7 +326,7 @@ function map() {
 }
 
 // ------------------------------------------------------------------ presence
-const presentText = r => !(r.key in D.present) ? "offen" : D.present[r.key] ? "zu Hause" : (D.config.zones.find(z => z.id === zoneOf(r)) || {}).name || (D.coming[r.key] ? "kommt gerade heim" : "unterwegs");
+const presentText = r => !(r.key in D.present) ? "offen" : D.present[r.key] ? "zu Hause" : (D.config.zones.find(z => z.id === zoneOf(r)) || {}).name || (D.coming[r.key] ? `kommt heim, noch etwa ${D.eta[r.key]}\u00a0min` : "unterwegs");
 const MUTE = "Meldet sich nicht, zählt gerade nicht mit";
 const newRule = (name, devices) => ({ key: "", name, mode: "any", count: 2, devices });
 let R = null;
@@ -433,15 +436,16 @@ async function findWifi(b, key) {
 }
 function tagCard() {
   const t = D.tags;
-  let s = `<p>AirTags und andere Objekte liefert Apple nur verschlüsselt. Das Plugin braucht deshalb für jeden Tag seine Schlüsseldatei. Wie du dazu kommst und wann es nicht geht, steht in der <a href="index.php?tab=help">Hilfe</a>.</p>`;
+  let s = `<p>AirTags und andere Objekte liefert Apple nur verschlüsselt. Das Plugin braucht deshalb für jeden Tag seine Schlüsseldatei. Einzelheiten stehen in der <a href="index.php?tab=help">Hilfe</a>.</p>`;
   if (!t.installed) return card("AirTags und Objekte", s + `<div class="wo-warn">Der Teil für Tags ist nicht installiert. Starte unter „Einstellungen“ die Einrichtung.</div>`);
+  if (!SECURE) return card("AirTags und Objekte", s + insecure("Schlüssel und Passwörter nimmt das Plugin"));
   s += `<div class="wo-grid">${field("Schlüsseldatei", `<input class="ds-input" type="file" id="t-file" accept=".json,.plist,.txt,.key">`, "JSON von FindMy.py, entschlüsselte plist, devices.json von macless-haystack oder Textdatei mit dem privaten Schlüssel")}${field("Name", input("t-name", "", 'maxlength="40" placeholder="z. B. Schlüsselbund"'))}${field("Person", input("t-person", "", 'maxlength="40" list="wo-people" placeholder="Ohne Person"'))}</div>
     <div class="wo-btns"><button class="ds-btn" id="t-add">Tag hinzufügen</button></div>`;
   if (t.state === "ok") s += `<div class="wo-btns"><span class="ds-label">Für Tags angemeldet${t.polled ? ", letzte Abfrage " + ago(Math.floor((D.now - t.polled) / 60)) : ""}.</span><button class="ds-btn off" id="t-out">Tags abmelden</button></div>`;
   else if (t.state === "code") s += `<h3 style="margin:0">Code für Tags</h3><div class="wo-grid">${field("Code erhalten über", `<select class="ds-input" id="t-way">${(t.ways || []).map((w, i) => `<option value="${i}" ${i === tagWay ? "selected" : ""}>${esc(w)}</option>`).join("")}</select>`)}${field("Code mit 6 Ziffern", codeInput("t-code"))}</div>
     <div class="wo-btns"><button class="ds-btn off" id="t-req">Code anfordern</button><button class="ds-btn" id="t-send">Bestätigen</button><button class="ds-btn off" id="t-out">Abbrechen</button></div>`;
   else if (D.devices.some(d => d.src === "tag")) s += `<h3 style="margin:0">Anmeldung für Tags</h3>${t.text ? `<div class="wo-warn">${esc(t.text)}</div>` : ""}
-    <div class="wo-warn"><b>Achtung:</b> Für Tags muss das Passwort dauerhaft lesbar auf dem LoxBerry liegen (geschützte Datei). Nimm dafür besser einen zweiten Apple-Account, der schon einmal auf einem Apple-Gerät angemeldet war. Der Tag muss nicht zu diesem Account gehören, der Schlüssel reicht.</div>
+    <p>Nimm dafür einen <b>zweiten Apple-Account</b>, nicht deinen eigenen. Der Tag muss nicht zu diesem Account gehören, der Schlüssel reicht. Der Account muss schon einmal auf einem Apple-Gerät angemeldet gewesen sein. Das Passwort wird nicht gespeichert; läuft die Sitzung ab, meldest du dich neu an.</p>
     <div class="wo-grid">${field("Apple-Account", input("t-user", "", 'autocomplete="off"'))}${field("Passwort", input("t-pw", "", 'type="password" autocomplete="off"'))}</div>
     <div class="wo-btns"><button class="ds-btn" id="t-go">Für Tags anmelden</button></div><p class="ds-hint">Bei der ersten Anmeldung lädt das Plugin rund 2 MB Programmteile von Apple. Der Account zeigt danach ein zusätzliches Gerät.</p>`;
   return card("AirTags und Objekte", s);
@@ -523,13 +527,13 @@ function loxone() {
       <div class="wo-btns"><a class="ds-btn ${c.mqtt.enabled ? "" : "off"}" data-ajax="false" download href="ajax.php?action=template&amp;kind=mqtt">Vorlage für MQTT</a><a class="ds-btn ${c.udp.enabled ? "" : "off"}" data-ajax="false" download href="ajax.php?action=template&amp;kind=udp">Vorlage für UDP</a></div>
       <p class="ds-label">MQTT ${c.mqtt.enabled ? (D.mqtt.connected ? "ist verbunden" : "ist getrennt. " + esc(D.mqtt.error)) : "ist aus"}, UDP ${c.udp.enabled ? (D.udp_error ? "meldet: " + esc(D.udp_error) : "ist an") : "ist aus"}. Beim MQTT-Gateway von LoxBerry 4 musst du <code>${p}/#</code> selbst als Abonnement eintragen.</p>
       <div class="wo-scroll"><table><tr><th>MQTT-Thema</th><th>UDP</th><th>Bedeutung</th></tr>${FIELDS.map(f => `<tr><td><code>${p}/${k}/${f[0]}</code></td><td>${/name/.test(f[0]) ? "" : `<code>${k} ${f[0]}=</code>`}</td><td>${f[1]}</td></tr>`).join("")}
-      ${D.config.presence.map(r => `<tr><td><code>${p}/presence/${esc(r.key)}</code></td><td><code>presence ${esc(r.key)}=</code></td><td>1 = ${esc(r.name)} ist zu Hause</td></tr><tr><td><code>${p}/presence/${esc(r.key)}/coming</code></td><td><code>presence ${esc(r.key)} coming=</code></td><td>1 = ${esc(r.name)} kommt gerade heim</td></tr>`).join("")}${D.config.presence.slice(0, 1).map(r => D.config.zones.map(z => [["arrived", "kommt an"], ["left", "geht"]].map(([w, t]) => `<tr><td><code>${p}/presence/${esc(r.key)}/zone${z.id}/${w}</code></td><td><code>presence ${esc(r.key)} zone${z.id} ${w}=</code></td><td>Kurz 1 = ${esc(r.name)} ${t}: ${esc(z.name)}${D.config.presence.length > 1 ? ", ebenso für die anderen" : ""}</td></tr>`).join("")).join("")).join("")}${D.config.presence.length ? `<tr><td><code>${p}/presence/anyone</code></td><td><code>presence anyone=</code></td><td>1 = jemand ist zu Hause, 0 = alle sind weg</td></tr>` : ""}
+      ${D.config.presence.map(r => `<tr><td><code>${p}/presence/${esc(r.key)}</code></td><td><code>presence ${esc(r.key)}=</code></td><td>1 = ${esc(r.name)} ist zu Hause</td></tr><tr><td><code>${p}/presence/${esc(r.key)}/coming</code></td><td><code>presence ${esc(r.key)} coming=</code></td><td>1 = ${esc(r.name)} kommt gerade heim</td></tr><tr><td><code>${p}/presence/${esc(r.key)}/eta</code></td><td><code>presence ${esc(r.key)} eta=</code></td><td>Geschätzte Minuten bis zur Ankunft, 0 = zu Hause, 999 = nicht auf dem Heimweg</td></tr>`).join("")}${D.config.presence.slice(0, 1).map(r => D.config.zones.map(z => [["arrived", "kommt an"], ["left", "geht"]].map(([w, t]) => `<tr><td><code>${p}/presence/${esc(r.key)}/zone${z.id}/${w}</code></td><td><code>presence ${esc(r.key)} zone${z.id} ${w}=</code></td><td>Kurz 1 = ${esc(r.name)} ${t}: ${esc(z.name)}${D.config.presence.length > 1 ? ", ebenso für die anderen" : ""}</td></tr>`).join("")).join("")).join("")}${D.config.presence.length ? `<tr><td><code>${p}/presence/anyone</code></td><td><code>presence anyone=</code></td><td>1 = jemand ist zu Hause, 0 = alle sind weg</td></tr>${[["eta", "Minuten bis zur nächsten Ankunft, Werte wie oben"], ["last", `Kurz 1 = der Letzte ist gegangen, alle sind seit ${c.empty}\u00a0min weg`], ["first", "Kurz 1 = der Erste kommt ins leere Haus"]].map(([w, t]) => `<tr><td><code>${p}/presence/anyone/${w}</code></td><td><code>presence anyone ${w}=</code></td><td>${t}</td></tr>`).join("")}` : ""}
       <tr><td><code>${p}/service/login</code></td><td><code>service login=</code></td><td>1 = neue Anmeldung nötig</td></tr><tr><td><code>${p}/service/error</code></td><td><code>service error=</code></td><td>1 = Apple antwortet nicht</td></tr></table></div>`)}
     ${card("Befehle senden", `<p>Loxone kann eine Abfrage auslösen und ein Gerät klingeln lassen, zum Beispiel über einen Taster „Handy suchen“.</p>
       <div class="wo-btns"><a class="ds-btn" data-ajax="false" download href="ajax.php?action=template&amp;kind=out">Vorlage für Befehle</a></div>
       <p class="ds-label">Per HTTP:<br><code>${esc(base)}?key=${esc(c.trigger_key)}&amp;do=sound&amp;device=${k}</code><br><code>${esc(base)}?key=${esc(c.trigger_key)}&amp;do=refresh</code></p>
       <p class="ds-label">Per MQTT: <code>${p}/${k}/cmd/sound</code> oder <code>${p}/${k}/cmd/refresh</code> mit dem Wert 1</p>${c.presence.length ? `<p class="ds-label">Handy einer Person suchen, es klingelt ihr aktuelles iPhone:<br><code>${esc(base)}?key=${esc(c.trigger_key)}&amp;do=sound&amp;person=${esc(c.presence[0].key)}</code><br><code>${p}/presence/${esc(c.presence[0].key)}/cmd/sound</code> mit dem Wert 1</p>` : ""}`)}
-    ${card("Wofür es taugt", `<p>Die Werte kommen mit einigen Minuten Verzögerung. Gut für „Alle sind weg“, Heizungsabsenkung, Akku-Warnung und Handysuche. <b>Öffne damit keine Türen oder Tore und schalte keine Alarmanlage unscharf.</b></p>`)}`;
+    ${card("Wofür es taugt", `<p>Die Werte kommen mit einigen Minuten Verzögerung. Gut für „Letzter geht“, Heizung nach Ankunftszeit, Akku-Warnung und Handysuche. <b>Öffne damit keine Türen oder Tore und schalte keine Alarmanlage unscharf.</b></p>`)}`;
   bindTransfer();
 }
 // which UDP port is free? Asks LoxBerry, the other plugins and the project on the Miniserver
@@ -575,14 +579,14 @@ function settings() {
       <div class="wo-grid">${field("Abstand in min daheim", input("s-svh", c.saver.home, 'type="number" min="2" max="240"'))}${field("Abstand in min nachts", input("s-svn", c.saver.night, 'type="number" min="2" max="240"'))}${field("Nacht von", input("s-svf", c.saver.from, 'type="time"'))}${field("Nacht bis", input("s-svt", c.saver.to, 'type="time"'))}</div>`)}
     ${card("Akku-Warnung", `${check("s-ba", c.battery.enabled, "Warnen, wenn iPhone oder Watch zu Hause nicht lädt", "Loxone bekommt je Gerät den Wert „battery_low“, zum Beispiel für eine Push-Nachricht.")}
       <div class="wo-grid">${field("Akku unter %", input("s-bab", c.battery.below, 'type="number" min="5" max="80"'))}${field("Von", input("s-baf", c.battery.from, 'type="time"'))}${field("Bis", input("s-bat", c.battery.to, 'type="time"'))}</div>`)}
-    ${card("Anwesenheit", `<div class="wo-grid">${field("Verstummte Geräte nicht mitzählen nach Stunden", input("s-si", c.silent_h, 'type="number" min="0" max="48"'), "0 = immer mitzählen. Meldet sich kein Gerät der Person, bleibt der letzte Wert stehen.")}${field("Protokoll Kommen und Gehen, Tage", input("s-jo", c.journal, 'type="number" min="0" max="365"'), "0 = aus. Ausschalten löscht das Protokoll.")}</div>`)}
+    ${card("Anwesenheit", `<div class="wo-grid">${field("Verstummte Geräte nicht mitzählen nach Stunden", input("s-si", c.silent_h, 'type="number" min="0" max="48"'), "0 = immer mitzählen. Meldet sich kein Gerät der Person, bleibt der letzte Wert stehen.")}${field("„Letzter geht“ nach Minuten", input("s-em", c.empty, 'type="number" min="0" max="120"'), "So lange müssen alle weg sein. Kommt vorher jemand zurück, passiert nichts.")}${field("Protokoll Kommen und Gehen, Tage", input("s-jo", c.journal, 'type="number" min="0" max="365"'), "0 = aus. Ausschalten löscht das Protokoll.")}</div>`)}
     <div class="wo-btns" style="margin-top:20px"><button class="ds-btn" id="s-save">Speichern</button></div>
-    ${card("Apple-Account", a.state === "ok" ? `<p>Angemeldet als ${esc(a.user)}. Das Passwort ist ${a.stored ? "gespeichert" : "nicht gespeichert"}.</p><div class="wo-btns"><button class="ds-btn off" id="s-out">Abmelden</button></div>` : `<p>Nicht angemeldet.</p><div class="wo-btns"><a class="ds-btn" href="index.php">Zur Anmeldung</a></div>`)}
+    ${card("Apple-Account", a.state === "ok" ? `<p>Angemeldet als ${esc(a.user)}. Das Passwort ist nicht gespeichert.</p><div class="wo-btns"><button class="ds-btn off" id="s-out">Abmelden</button></div>` : `<p>Nicht angemeldet.</p><div class="wo-btns"><a class="ds-btn" href="index.php">Zur Anmeldung</a></div>`)}
     ${backupCard()}
     ${serviceCard()}`;
   bindBackup();
-  on("s-save", b => run(b, "save_settings", { interval: numval("s-int"), tag_interval: numval("s-tag"), locate: $("s-loc").checked, family: $("s-fam").checked, coords: $("s-co").checked, address: $("s-ad").checked, silent_h: numval("s-si"), journal: numval("s-jo"), saver: { enabled: $("s-sv").checked, home: numval("s-svh"), night: numval("s-svn"), from: val("s-svf"), to: val("s-svt") }, battery: { enabled: $("s-ba").checked, below: numval("s-bab"), from: val("s-baf"), to: val("s-bat") }, places: $("s-pl").checked }));
-  on("s-out", b => { if (confirm("Bei Apple abmelden? Die Sitzung und ein gespeichertes Passwort werden gelöscht, die Geräteauswahl bleibt.")) run(b, "logout", {}, "Abgemeldet"); });
+  on("s-save", b => run(b, "save_settings", { interval: numval("s-int"), tag_interval: numval("s-tag"), locate: $("s-loc").checked, family: $("s-fam").checked, coords: $("s-co").checked, address: $("s-ad").checked, silent_h: numval("s-si"), empty: numval("s-em"), journal: numval("s-jo"), saver: { enabled: $("s-sv").checked, home: numval("s-svh"), night: numval("s-svn"), from: val("s-svf"), to: val("s-svt") }, battery: { enabled: $("s-ba").checked, below: numval("s-bab"), from: val("s-baf"), to: val("s-bat") }, places: $("s-pl").checked }));
+  on("s-out", b => { if (confirm("Bei Apple abmelden? Die Sitzung wird gelöscht, die Geräteauswahl bleibt.")) run(b, "logout", {}, "Abgemeldet"); });
   bindService();
 }
 const when = ts => new Date(ts * 1000).toLocaleString("de-AT", { dateStyle: "short", timeStyle: "short" });

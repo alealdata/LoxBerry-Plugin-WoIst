@@ -12,6 +12,11 @@ function wo_updating() {
     return file_exists($dir) && time() - (int)@filemtime($dir) < 1800;
 }
 
+/* https, or a request of the LoxBerry to itself */
+function wo_secure() {
+    return (!empty($_SERVER['HTTPS']) && strtolower($_SERVER['HTTPS']) !== 'off') || in_array(isset($_SERVER['REMOTE_ADDR']) ? $_SERVER['REMOTE_ADDR'] : '', array('127.0.0.1', '::1'), true);
+}
+
 /* one request to the service. The socket is only accessible for the user loxberry */
 function wo_ask($q, $timeout = 120) {
     $path = (is_dir('/dev/shm') ? '/dev/shm/' . basename(LBPBINDIR) : LBPLOGDIR) . '/woist.sock';
