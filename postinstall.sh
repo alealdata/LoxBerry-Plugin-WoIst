@@ -13,7 +13,7 @@ chmod +x "$BIN/woist.py" "$BIN/woist.sh"
 mkdir -p "$DATA" "$LBHOME/log/plugins/$PFOLDER"
 chmod 700 "$DATA"
 chmod 600 "$LBHOME/config/plugins/$PFOLDER/woist.json" 2>/dev/null
-for x in venv session tags account.json state.json before_restore.json; do
+for x in venv session tags account.json state.json places.json journal.json before_restore.json; do
     [ -e "$KEEP/$x" ] && [ ! -e "$DATA/$x" ] && mv "$KEEP/$x" "$DATA/$x"
 done
 echo "<INFO> Bibliotheken einrichten (dauert beim ersten Mal ein paar Minuten)"

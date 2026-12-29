@@ -63,6 +63,16 @@
 .wo-grip{border-radius:50%;background:#fff;border:4px solid var(--export);box-shadow:0 2px 8px rgba(11,20,51,.4);cursor:grab}
 .wo-grip.mid{background:var(--export);border-color:#fff}
 #wo-app [hidden]{display:none}
+/* devices */
+.wo-edit{display:flex;flex-direction:column;gap:12px;padding:4px 0}
+.wo-edit .ds-row{margin-top:8px}
+/* the same help in the panel behind the question mark of LoxBerry */
+.lb-helppanel .ds-card{margin:0 0 20px}
+.lb-helppanel .ds-title{font-size:18px;margin:0 0 6px}
+.lb-helppanel table{border-collapse:collapse;font-size:14px}
+.lb-helppanel td,.lb-helppanel th{text-align:left;vertical-align:top;padding:5px 6px;border-bottom:1px solid #d3d9ee}
+.lb-helppanel ul,.lb-helppanel ol{padding-left:20px}
+.lb-helppanel code{word-break:break-all}
 /* presence */
 .wo-here{display:flex;flex-wrap:wrap;gap:8px;margin-top:14px}
 #wo-app .wo-here a{padding:10px 14px;border-radius:var(--radius-sm);background:var(--line);color:var(--ink);text-decoration:none}

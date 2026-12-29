@@ -3,13 +3,17 @@ import time
 import unittest
 
 import fake
+import geo
+import journal
+import places
 import presence
+import projekt
 import test_woist
 import wifi
 import woist
 from cloud import Temporary
 
-IP, MAC = "192.168.1.50", "02:00:00:00:00:01"
+IP, MAC, MAC2 = "192.168.1.50", "02:00:00:00:00:01", "02:00:00:00:00:02"
 ALWAYS, NEVER = {"from": "00:00", "to": "23:59"}, {"from": "00:00", "to": "00:00"}
 M = test_woist.M
 
@@ -21,7 +25,8 @@ class New(test_woist.Base):
         self.s.cfg["saver"].update(NEVER)
         self.s.cfg["battery"].update(ALWAYS)
         self.there = {}
-        wifi.ANSWER_S, wifi.knock, wifi.answered = 0, lambda ips: None, lambda: self.there
+        self.asked = []
+        wifi.ANSWER_S, wifi.knock, wifi.answered, wifi.network = 0, lambda ips: self.asked.append(list(ips)), lambda: self.there, lambda: ["192.168.1.1", "192.168.1.2"]
 
     a = property(lambda self: self.s.cfg["devices"][0])       # settings are replaced as a whole when they are stored
     b = property(lambda self: self.s.cfg["devices"][1])
@@ -60,21 +65,30 @@ class New(test_woist.Base):
         self.s.poll(False)
         self.assertEqual(self.s.presences()["anna"], 1, "nobody reports: the last answer stays")
 
+    def save_wifi(self, d, text, ok=True):
+        return self.ask("save_device", ok, key=d["key"], name=d["name"], enabled=True, wifi=text)
+
     def test_wifi(self):
         self.link("any", self.a["key"])
         self.go(self.a, 5000)
         self.assertEqual(self.s.presences()["anna"], 0)
-        for bad in ("8.8.8.8", "quatsch", "127.0.0.1", "192.168.1.500"):
-            self.ask("save_device", False, key=self.a["key"], name="H", enabled=True, wifi=bad)
-        self.ask("save_device", False, key=self.b["key"], name="Watch", enabled=True, wifi=IP)
-        self.ask("save_device", key=self.a["key"], name="H", enabled=True, wifi=IP)
+        for bad in ("192.168.1.5", "quatsch", "02:00:00:00:00", "01:00:00:00:00:01", " ".join("02:00:00:00:00:%02d" % i for i in range(5))):
+            self.save_wifi(self.a, bad, False)
+        self.save_wifi(self.a, "02-00-00-00-00-01, 020000000002")       # one device with two addresses
+        self.assertEqual(self.a["wifi"], [MAC, MAC2])
+        self.save_wifi(self.b, MAC2, False)
         self.s.look_wifi()
-        self.assertEqual((self.s.presences()["anna"], self.s.values(self.a)["wifi"]), (0, 0))
-        self.there = {IP: MAC}
+        self.assertEqual((self.s.presences()["anna"], self.s.values(self.a)["wifi"], len(self.asked[-1])), (0, 0, 2), "missing: the whole network is asked")
+        self.s.look_wifi()
+        self.assertEqual(self.asked[-1], [], "but not every time")
+        self.there = {MAC2: IP}
         self.s.look_wifi()
         v = self.s.values(self.a)
         self.assertEqual((self.s.presences()["anna"], v["home"], v["wifi"], v["distance"]), (1, 1, 1, 0.0))
-        self.assertEqual(self.a["wifi"], {"ip": IP, "mac": MAC})
+        self.there = {MAC: "192.168.1.51", MAC2: IP}
+        self.s.look_wifi()
+        self.assertEqual(self.asked[-1], [IP])
+        self.assertEqual(self.s.presences(), {"anna": 1, "anyone": 1}, "both answer: still one device")
         self.go(self.a, 5000, 5)
         self.there = {}
         self.st(self.a)["wifi_ts"] -= 700                    # asleep, the position is older than the last answer
@@ -89,22 +103,161 @@ class New(test_woist.Base):
         self.assertFalse(self.s.wake.is_set(), "once")
         self.go(self.a, 5000)
         self.assertEqual((self.s.values(self.a)["home"], self.s.presences()["anna"]), (0, 0))
-        self.there = {IP: "02:00:00:00:00:99"}
-        self.s.look_wifi()
-        self.assertEqual(self.s.values(self.a)["home"], 0, "another device has the address now")
-        self.assertTrue(self.ask("get")["devices"][0]["wifi"]["other"])
-        self.ask("wifi_learn", key=self.a["key"])
-        self.s.look_wifi()
-        self.assertEqual(self.s.values(self.a)["home"], 1)
         file = self.ask("backup")["backup"]
-        self.ask("save_device", key=self.a["key"], name="H", enabled=True, wifi="")
+        self.save_wifi(self.a, "")
         self.assertNotIn("wifi", self.s.values(self.a))
         self.ask("restore", backup=file)
-        self.assertEqual(self.s.cfg["devices"][0]["wifi"]["ip"], IP)
+        self.assertEqual(self.a["wifi"], [MAC, MAC2])
+        self.a["wifi"] = {"ip": IP, "mac": MAC}              # as version 0.4.0 stored it
+        self.s.save()
+        self.assertEqual(woist.Service(fake.FakeCloud(), fake.FakeTags()).cfg["devices"][0]["wifi"], [MAC])
+
+    def test_wifi_find(self):
+        self.save_wifi(self.a, MAC)
+        self.there = {MAC: IP, "02:00:00:00:00:07": "192.168.1.7", "00:11:22:33:44:55": "192.168.1.8", "00:11:22:33:44:56": "192.168.1.9"}
+        wifi.phones = lambda ips: {"192.168.1.8"}
+        rows = self.ask("wifi_find", **{"from": "192.168.1.7"})["rows"]
+        self.assertEqual([(r["ip"], r["viewer"], r["phone"], r["used"]) for r in rows], [("192.168.1.7", True, False, ""), ("192.168.1.8", False, True, ""), (IP, False, False, "Handy Test")])
+
+    def test_wifi_expires(self):
+        tables = [{MAC: IP}, {MAC2: "192.168.1.51"}]
+        wifi.answered = lambda: tables.pop(0)
+        self.assertEqual(wifi.look([IP]), {MAC: IP, MAC2: "192.168.1.51"})
 
     def test_wifi_table(self):
         t = "192.168.1.50 dev eth0 lladdr 02:00:00:00:00:01 REACHABLE\n192.168.1.51 dev eth0 lladdr 02:00:00:00:00:02 STALE\n192.168.1.52 dev eth0  FAILED\n192.168.1.53 dev eth0 lladdr 02:00:00:00:00:03 ref 1 used 0/0/0 probes 1 REACHABLE \n"
-        self.assertEqual(wifi.parse(t), {"192.168.1.50": MAC, "192.168.1.53": "02:00:00:00:00:03"})
+        self.assertEqual(wifi.parse(t), {MAC: "192.168.1.50", "02:00:00:00:00:03": "192.168.1.53"})
+        self.assertEqual((len(wifi.hosts("192.168.1.5", 24)), len(wifi.hosts("10.1.2.3", 8)), len(wifi.hosts("192.168.1.5", 28)), wifi.hosts("8.8.8.8", 24)), (253, 253, 13, []))
+
+    def test_places(self):
+        self.s.cfg["devices"][1]["enabled"] = False
+        self.s.state = {}
+        base = int(time.time()) - 5 * 86400
+        def day(n, metres, minutes=40, hour=0):  # noqa: E306
+            for m in (0, minutes):
+                self.s.update(self.a, {"lat": fake.HOME[0] + metres * M, "lon": fake.HOME[1], "acc": 20, "ts": base + n * 86400 + hour * 3600 + m * 60})
+        for n in range(3):
+            day(n, 100)                                      # at home
+            day(n, 5000 + 20 * n, hour=2)                            # work
+            day(n, 9000, 5, 4)                                  # only passing by
+        day(3, 12000, hour=6)
+        g = self.ask("get")["places"]
+        self.assertEqual([(p["days"], round(geo.distance(p["lat"], p["lon"], *fake.HOME), -2)) for p in g], [(3, 5000)])
+        self.assertEqual(set(woist.read_json(woist.PLACES_FILE)[0]), {"id", "lat", "lon", "days", "skip"}, "without a name")
+        self.assertEqual(len(woist.Service(fake.FakeCloud(), fake.FakeTags()).places), 2)
+        zone = {"id": 0, "name": "Arbeit", "lat": g[0]["lat"], "lon": g[0]["lon"], "radius": 150}
+        self.ask("save_zones", zones=self.s.cfg["zones"] + [zone])
+        self.assertEqual(self.ask("get")["places"], [], "is a zone now")
+        self.ask("save_zones", zones=self.s.cfg["zones"][:1])
+        self.ask("place_skip", id=g[0]["id"])
+        self.assertEqual(self.ask("get")["places"], [])
+        self.ask("place_skip", False, id=99)
+        self.assertEqual([p["skip"] for p in places.tidy(self.s.places, 10 ** 7)], [True], "old days are forgotten")
+        self.ask("save_settings", interval=5, tag_interval=30)
+        self.assertEqual((self.s.places, woist.read_json(woist.PLACES_FILE)), ([], []), "switched off: deleted")
+
+    def test_old_devices(self):
+        new = self.s.cloud.devices
+        gone = dict(deviceStatus="201", location=None)
+        new += [fake.raw("O1", "Ganz anderer Name", deviceDisplayName="iPhone SE", **gone), fake.raw("O2", "Berts altes", prsId="77", deviceDisplayName="iPhone 8", **gone),
+                fake.raw("P1", "iPad", deviceDisplayName="iPad Air"), fake.raw("P2", "iPad Küche", deviceDisplayName="iPad mini", **gone), fake.raw("P3", "iPad", deviceDisplayName="iPad 6", **gone),
+                fake.raw("W2", "Alte Uhr", deviceDisplayName="Apple Watch SE", age=8 * 86400, deviceStatus="201"), fake.raw("X1", "iPhone Urlaub", age=3 * 86400, deviceStatus="201")]
+        self.s.poll(False)
+        old = lambda: {f["id"] for f in self.ask("get")["found"] if f["old"]}  # noqa: E731
+        self.assertEqual(old(), {"O1", "O2", "P3", "W2"}, "a second iPad with its own name and a phone silent for three days are not old")
+        self.ask("add_device", id="O1")
+        self.assertEqual([d["old"] for d in self.ask("get")["devices"]], [False, False, True])
+        for d in new:
+            d["location"] = None
+        self.s.poll(False)
+        self.assertEqual(old(), set(), "nobody reports: no judgement")
+
+    def test_moves(self):
+        woist.PULSE_S = 0.2
+        got, udp_got = [], []
+        class Broker:  # noqa: E306
+            connected, error = True, ""
+            publish = staticmethod(lambda t, v, retain=True: got.append((t, v, retain)))
+            stop = staticmethod(lambda: None)
+        send, woist.udp.send = woist.udp.send, lambda h, p, rows: (udp_got.extend(rows), (0, ""))[1]
+        self.addCleanup(setattr, woist.udp, "send", send)
+        self.ask("save_zones", zones=self.s.cfg["zones"][:1] + [{"id": 0, "name": "Arbeit", "lat": fake.HOME[0] + 5000 * M, "lon": fake.HOME[1], "radius": 150}])
+        self.link("any", self.a["key"], self.b["key"])
+        self.s.cfg["udp"].update(enabled=True, ms="192.0.2.9")
+        self.s.mqtt = Broker
+        home, work = (z["id"] for z in self.s.cfg["zones"])
+        on = lambda: [t.split("/", 2)[2] for t, v, _ in got if v == 1 and t.startswith("presence/anna/zone")]  # noqa: E731
+        log = lambda: [(r["name"], r["come"]) for r in self.ask("journal")["rows"][::-1]]  # noqa: E731
+        self.go(self.b, 2000)
+        self.s.publish(True)
+        self.assertEqual((on(), log()), ([], []), "the first answer is no arrival")
+        self.go(self.a, 2000)
+        self.s.publish()
+        self.s.publish()                                     # once is enough
+        self.assertEqual((on(), log()), (["zone%d/left" % home], [("Zuhause", False)]))
+        self.assertEqual({r for t, _, r in got if t.startswith("presence/anna/zone")}, {False}, "never kept by the broker")
+        self.assertIn(b"presence anna zone%d left=1" % home, udp_got)
+        time.sleep(0.5)
+        self.assertEqual([v for t, v, _ in got if t.endswith("zone%d/left" % home)][-2:], [1, 0])
+        got.clear()
+        self.go(self.a, 5000)
+        self.s.publish()
+        self.s.update(self.a, {"lat": fake.HOME[0], "lon": fake.HOME[1], "acc": 9000, "ts": int(time.time()) + 1})        # coarse: no change
+        self.s.publish()
+        self.assertEqual(on(), ["zone%d/arrived" % work])
+        s = woist.Service(fake.FakeCloud(), fake.FakeTags())
+        s.publish()
+        self.assertEqual((s.at["anna"], len(s.journal)), (work, 2), "a restart is no arrival")
+        time.sleep(0.3)
+        got.clear()
+        self.st(self.a)["loc"]["ts"] -= 60
+        self.go(self.a, 0)
+        self.s.publish()
+        self.assertEqual(sorted(on()), sorted(["zone%d/left" % work, "zone%d/arrived" % home]))
+        self.assertEqual(log(), [("Zuhause", False), ("Arbeit", True), ("Arbeit", False), ("Zuhause", True)])
+        for kind, text in (("udp", "presence anna zone%d arrived=" % work), ("mqtt", "presence/anna/zone%d/left=" % work)):
+            self.assertIn(text, self.ask("template", kind=kind)["xml"])
+        n = len(self.s.journal)
+        self.ask("save_zones", zones=[dict(z, radius=400) for z in self.s.cfg["zones"]])
+        self.assertEqual(len(self.s.journal), n, "another size of the zone is no arrival")
+        self.s.journal[0]["ts"] -= 31 * 86400
+        self.assertEqual(len(self.ask("journal")["rows"]), n - 1)
+        self.ask("save_settings", interval=5, tag_interval=30)
+        self.assertEqual(self.s.cfg["journal"], 30)
+        self.assertNotIn("journal.json", str(self.ask("backup")))
+        self.ask("save_presence", presence=[])
+        self.assertEqual(woist.read_json(woist.JOURNAL_FILE), [], "entries go with the person")
+        self.s.journal = [{"ts": int(time.time()), "who": "anna", "zone": 1, "name": "x", "come": True}]
+        self.ask("save_settings", interval=5, tag_interval=30, journal=0)
+        self.assertEqual((self.s.journal, self.ask("journal")["days"]), ([], 0))
+
+    def test_place(self):
+        z, rule = [(1, "Zuhause"), (2, "Arbeit"), (3, "Schule")], lambda mode, *at: {"mode": mode, "count": 1, "at": list(at)}
+        for want, r, home, was in ((1, rule("any", 1, 2), 1, None), (2, rule("any", 0, 2), 0, 1), (0, rule("all", 0, 2), 0, 2), (3, rule("all", 3, 3), 0, 2),
+                                   (2, rule("any", -1), 0, 2), (None, rule("any", -1), 0, None), (0, rule("any", -1), 0, 1), (0, rule("any", 0), 0, None), (2, rule("any"), 0, 2)):
+            self.assertEqual(journal.place(r, home, z, was), want, (r, home, was))
+
+    def test_udp_check(self):
+        calls = []
+        ms = {"1": {"name": "Haus", "base": "http://192.0.2.9", "auth": "x"}}
+        projekt.miniservers = lambda g: ms
+        def read(m, old):  # noqa: E306
+            calls.append(1)
+            return {"datei": "sps_1_20261229120000.zip", "ein": [[7073, "Heizung"], [7074, "Wo ist?"]], "aus": []}
+        projekt.read = read
+        with_ms = lambda **q: self.ask("udp_check", ms="192.0.2.9", **q)  # noqa: E731
+        r = with_ms(port=7073)
+        self.assertEqual((len(r["conflicts"]), r["suggest"], r["projects"][0]["count"]), (1, 7074, 2))
+        r = with_ms(port=7074)
+        self.assertEqual((r["conflicts"], r["input"], len(calls)), ([], True, 1), "read once")
+        with_ms(port=7074, refresh=True)
+        self.assertEqual(len(calls), 2)
+        send = lambda ok, port: self.ask("save_transfer", ok, mqtt={"enabled": False, "prefix": "woist"}, udp={"enabled": True, "ms": "192.0.2.9", "port": port})  # noqa: E731
+        self.assertIn("Loxone-Projekt", send(False, 7073)["error"])
+        before = dict(self.s.cfg)
+        send(True, 7074)
+        self.assertEqual({k for k in before if before[k] != self.s.cfg[k]}, {"udp"})
+        self.assertEqual(projekt.ports('<C Type="VirtualUdpIn" Title="A &amp; B" Port="7080"/> /dev/udp/192.0.2.3/7999'), {"ein": [[7080, "A & B"]], "aus": [["192.0.2.3", 7999]]})
 
     def test_coming(self):
         c = lambda *m, age=0: presence.coming([[i * 600, x] for i, x in enumerate(m)], (len(m) - 1) * 600 + age, 1200)  # noqa: E731

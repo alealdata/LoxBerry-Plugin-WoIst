@@ -40,7 +40,7 @@ fi
 LBHOMEDIR="$LBHOME" bash "$LBHOME/bin/plugins/$PFOLDER/woist.sh" stop >/dev/null 2>&1
 mkdir -p "$KEEP"
 [ -s "$CFG" ] && cp -p "$CFG" "$KEEP/woist.json"
-for x in venv session tags account.json state.json before_restore.json; do
+for x in venv session tags account.json state.json places.json journal.json before_restore.json; do
     [ -e "$DATA/$x" ] && { rm -rf "${KEEP:?}/$x"; mv "$DATA/$x" "$KEEP/$x"; }
 done
 exit 0

@@ -59,6 +59,10 @@ case 'log':
     $lines = explode("\n", rtrim((string)@file_get_contents(LBPLOGDIR . $name)));
     out(array('ok' => true, 'log' => implode("\n", array_slice($lines, -300))));
 
+case 'wifi_find':
+    $q['from'] = $_SERVER['REMOTE_ADDR'];                      // the phone that shows this page can be chosen at once
+    out(wo_ask($q));
+
 case 'trigger':
     fail('Unbekannte Aktion');
 

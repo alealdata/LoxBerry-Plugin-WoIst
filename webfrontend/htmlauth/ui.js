@@ -60,13 +60,8 @@ function bindLogin() {
 
 // ------------------------------------------------------------------ overview
 const placeOf = d => { const v = d.values; return v.home ? "Zu Hause" : v.zone > 0 ? esc(v.zone_name) : v.zone === 0 ? "Unterwegs" : !d.loc ? "Keine Position" : d.near ? "Nahe " + esc(d.near) : D.config.zones.length ? "Position ungenau" : "Keine Zone"; };
-// replaced by a newer device of the same name: silent for a week, while the other one reports
 const OLD = "Altes Gerät, wird nicht mehr benützt";
-const silent = d => !d.values.online && !d.values.wifi && (!d.loc || d.values.age > 10080);
-const isOld = d => {
-  const [name, model, owner] = d.match || [], kind = m => String(m || "").split(" ")[0];
-  return d.src === "icloud" && !!name && silent(d) && D.devices.some(x => x !== d && x.src === "icloud" && x.match && x.match[0] === name && x.match[2] === owner && kind(x.match[1]) === kind(model) && !silent(x) && x.loc);
-};
+const isOld = d => d.old;
 const addressOf = d => d.address && !(d.values.zone > 0) ? (d.values.accuracy > 100 ? "etwa " : "") + esc(d.address) : "";
 const clock = ts => new Date(ts * 1000).toLocaleTimeString("de-AT", { hour: "2-digit", minute: "2-digit" });
 const tracking = d => !!d.track && d.track.until > D.now;
@@ -92,33 +87,21 @@ function lead() {
   if (!home && !away.length) return "Noch keine Positionen";
   return !away.length ? "Alles zu Hause" : away.length === 1 ? `${esc(away[0].name)} ist ${away[0].values.zone > 0 ? "in der Zone " + esc(away[0].values.zone_name) : "unterwegs"}` : `${home} zu Hause, ${away.length} nicht`;
 }
-function overview() {
-  const act = D.devices.filter(d => d.enabled);
-  let s = `<h1 class="wo-lead">${lead()}</h1>`;
+// who is at home, as buttons
+const here = () => D.config.presence.length && D.devices.some(d => d.enabled) ? `<div class="wo-here">${D.config.presence.map(r => `<a href="index.php?tab=presence" class="${D.present[r.key] ? "yes" : ""}"><b>${esc(r.name)}</b> ${presentText(r)}</a>`).join("")}</div>` : "";
+// errors, sign-in and what is still missing: on the start page and with the devices
+function notices() {
+  let s = "";
   if (D.error) s += `<div class="wo-warn" style="margin-top:12px">${esc(D.error)}. Das Plugin versucht es von selbst weiter; die letzten Werte bleiben stehen.</div>`;
   if (D.tags.error) s += `<div class="wo-warn" style="margin-top:12px">Tags: ${esc(D.tags.error)}</div>`;
-  const lost = !D.devices.length && D.backups.find(b => b.devices);
+  const lost = !D.devices.length && D.backups.find(b => b.devices), act = D.devices.some(d => d.enabled);
   if (lost) s += card("Einstellungen aus dem Backup?", `<p>Es ist kein Gerät eingetragen. Im letzten Backup vom ${esc(when(lost.ts))} stehen ${contents(lost)}.</p><div class="wo-btns"><button class="ds-btn" data-back="${esc(lost.name)}">Backup zurückholen</button></div>`);
   s += loginCard();
-  if (D.auth.state === "ok" && !act.length) s += card("Nächster Schritt", `<p>Wähle die Geräte aus, die nach Loxone sollen.</p><div class="wo-btns"><a class="ds-btn" href="index.php?tab=devices">Geräte auswählen</a></div>`);
-  else if (act.length && !D.config.zones.length) s += card("Nächster Schritt", `<p>Lege dein Zuhause fest. Erst dann gibt es „zu Hause“ und die Entfernung.</p><div class="wo-btns"><a class="ds-btn" href="index.php?tab=map&amp;zone=new">Zuhause festlegen</a></div>`);
-  const tile = d => {
-    const v = d.values, l = d.loc;
-    const info = [v.distance !== undefined && !v.home ? `${km(v.distance)} entfernt` : "", l ? ago(v.age) : "", l ? `auf ${num(v.accuracy)}\u00a0m genau` : ""].filter(Boolean).join(" · ");
-    const akku = v.battery === undefined ? "" : `Akku ${d.src === "tag" ? "etwa " : ""}${v.battery}\u00a0%${v.charging ? ", lädt" : ""}${v.battery_low ? " · <b>bitte laden</b>" : ""}`;
-    return `<section class="ds-card"><h2 class="ds-title">${esc(d.name)}</h2><div class="wo-place">${placeOf(d)}</div>${l ? `<a href="index.php?tab=map&amp;device=${esc(d.key)}">${addressOf(d) || "Auf der Karte zeigen"}</a>` : ""}<div class="ds-label">${[isOld(d) ? OLD : "", v.wifi ? "Im WLAN" : "", trackText(d), info, akku].filter(Boolean).join("<br>")}</div>
-      ${d.sound ? `<div class="wo-btns"><button class="ds-btn off" data-sound="${esc(d.key)}">Ton abspielen</button></div>` : ""}</section>`;
-  };
-  if (act.length && D.config.presence.length) s += `<div class="wo-here">${D.config.presence.map(r => `<a href="index.php?tab=presence" class="${D.present[r.key] ? "yes" : ""}"><b>${esc(r.name)}</b> ${presentText(r)}</a>`).join("")}</div>`;
-  const people = byPerson(act);
-  s += people.map(([p, list]) => (people.length > 1 || p ? `<h2 class="wo-person">${personName(p)}</h2>` : "") + `<div class="wo-devs">${list.map(tile).join("")}</div>`).join("");
-  if (act.length) s += `<div class="wo-btns" style="margin-top:20px"><button class="ds-btn" id="o-poll">Jetzt abfragen</button><span class="ds-label">${D.polled ? "Letzte Abfrage " + ago(Math.floor((D.now - D.polled) / 60)) + `, sonst alle ${D.pause}\u00a0min` + (D.pause > D.config.interval && !D.error ? D.all_home ? " (alle zu Hause)" : " (nachts)" : "") : ""}</span></div>`;
-  root.innerHTML = s;
-  bindLogin();
-  on("o-poll", b => run(b, "poll"));
-  root.querySelectorAll("[data-back]").forEach(autoBack);
-  root.querySelectorAll("[data-sound]").forEach(b => { b.onclick = () => run(b, "sound", { key: b.dataset.sound }); });
+  if (D.auth.state === "ok" && !act && TAB === "map") s += card("Nächster Schritt", `<p>Wähle die Geräte aus, die nach Loxone sollen.</p><div class="wo-btns"><a class="ds-btn" href="index.php?tab=devices">Geräte auswählen</a></div>`);
+  else if (act && !D.config.zones.length) s += card("Nächster Schritt", `<p>Lege dein Zuhause fest. Erst dann gibt es „zu Hause“ und die Entfernung.</p><div class="wo-btns"><a class="ds-btn" href="index.php?tab=map&amp;zone=new">Zuhause festlegen</a></div>`);
+  return s;
 }
+function bindNotices() { bindLogin(); root.querySelectorAll("[data-back]").forEach(autoBack); }
 
 // ------------------------------------------------------------------ map
 // The map is built once and only its content changes, so section and zoom stay as the user left them
@@ -185,10 +168,15 @@ function askTrack(key) {
   on("k-go", async b => { const minutes = Number($("k-min").value); b.disabled = true; const r = await api("track", { key, minutes }); b.disabled = false; if (r.ok) { stopEdit(); toast(r.text); await load(); showDevice(key); } });
   $("m-edit").scrollIntoView({ block: "center" });
 }
+// places visited again and again
+function drawPlaces() {
+  M.places.clearLayers();
+  D.places.forEach(p => L.circle([p.lat, p.lon], { radius: 150, color: "#b88700", weight: 2, dashArray: "4 6", fillOpacity: .12 }).bindTooltip(`Vorschlag: an ${p.days} Tagen besucht`).on("click", e => { if (!E) { L.DomEvent.stopPropagation(e); editZone(0, p); } }).addTo(M.places));
+}
 const clampRadius = v => Math.min(20000, Math.max(50, Math.round(v / 10) * 10));
 // id 0: a new zone in the middle of the map
-function editZone(id) {
-  const zs = D.config.zones, i = zs.findIndex(z => z.id === id), c = M.map.getCenter();
+function editZone(id, at) {
+  const zs = D.config.zones, i = zs.findIndex(z => z.id === id), c = at ? { lat: at.lat, lng: at.lon } : M.map.getCenter();
   if (i < 0 && zs.length >= 12) return toast("Höchstens 12 Zonen", true);
   E = i < 0 ? { id: 0, name: zs.length ? "" : "Zuhause", lat: c.lat, lon: c.lng, radius: 150 } : Object.assign({}, zs[i]);
   const home = i === 0 || !zs.length, src = located();
@@ -226,7 +214,7 @@ function editZone(id) {
   if ($("e-from")) $("e-from").onchange = () => { const d = located().find(x => x.key === $("e-from").value); if (d) { move(L.latLng(d.loc.lat, d.loc.lon)); fit(); } };
   const fit = () => M.map.fitBounds(L.latLng(E.lat, E.lon).toBounds(2 * E.radius), { padding: [60, 60], maxZoom: 17 });
   move(L.latLng(E.lat, E.lon));
-  if (i >= 0) fit();
+  if (i >= 0 || at) fit();
   on("e-stop", stopEdit);
   on("e-save", b => {
     const name = val("e-name"), radius = numval("e-rad");
@@ -268,14 +256,14 @@ function map() {
   }
   const first = !M || !M.el.isConnected;
   if (first) {
-    root.innerHTML = `<h1 class="wo-lead" id="m-lead"></h1><div class="wo-map" id="m-map"></div><div id="m-edit"></div><div class="wo-btns" id="m-tools" style="margin-top:12px"><button class="ds-btn" id="m-all">Alles zeigen</button><button class="ds-btn off" id="m-new">Zone hinzufügen</button><button class="ds-btn off" id="m-poll">Jetzt abfragen</button></div><div id="m-list"></div>
+    root.innerHTML = `<h1 class="wo-lead" id="m-lead"></h1><div id="m-top"></div><div class="wo-map" id="m-map"></div><div id="m-edit"></div><div class="wo-btns" id="m-tools" style="margin-top:12px"><button class="ds-btn" id="m-all">Alles zeigen</button><button class="ds-btn off" id="m-new">Zone hinzufügen</button><button class="ds-btn off" id="m-poll">Jetzt abfragen</button></div><div id="m-list"></div>
       <p class="ds-hint" style="margin-top:12px">Der Kreis um ein Gerät zeigt, wie ungenau die Ortung ist. Die Kartenbilder kommen von OpenStreetMap; der Dienst sieht dadurch, welchen Ausschnitt du ansiehst, aber keine Gerätenamen.</p>`;
-    M = { el: $("m-map"), map: L.map("m-map", { zoomSnap: 0.5 }).setView([47.6, 13.8], 7), pins: L.layerGroup(), ways: L.layerGroup(), areas: L.layerGroup(), edit: L.layerGroup() };
+    M = { el: $("m-map"), map: L.map("m-map", { zoomSnap: 0.5 }).setView([47.6, 13.8], 7), pins: L.layerGroup(), ways: L.layerGroup(), places: L.layerGroup(), areas: L.layerGroup(), edit: L.layerGroup() };
     E = null;
     M.map.attributionControl.setPrefix("Leaflet");
     L.tileLayer("https://tile.openstreetmap.org/{z}/{x}/{y}.png", { maxZoom: 19, attribution: "© OpenStreetMap-Mitwirkende" })
       .on("tileerror", () => { if (!M.warned) { M.warned = true; toast("Kartenbilder nicht erreichbar. Hat dieses Gerät Internet?", true); } }).addTo(M.map);
-    M.areas.addTo(M.map); M.ways.addTo(M.map); M.edit.addTo(M.map); M.pins.addTo(M.map);
+    M.areas.addTo(M.map); M.places.addTo(M.map); M.ways.addTo(M.map); M.edit.addTo(M.map); M.pins.addTo(M.map);
     M.map.on("zoomend", () => { pins(); if (M.place) M.place(); });
     M.map.on("click", e => { if (M.move) M.move(e.latlng); });
     on("m-new", () => editZone(0));
@@ -283,17 +271,26 @@ function map() {
     on("m-poll", b => run(b, "poll"));
   }
   $("m-lead").innerHTML = lead();
+  $("m-top").innerHTML = here() + notices();
+  bindNotices();
   drawAreas();
   if (first) { showAll(); const k = new URLSearchParams(location.search).get("device"); if (k) showDevice(k); if (new URLSearchParams(location.search).get("zone") === "new") editZone(0); }
   pins();
   ways();
+  drawPlaces();
   const act = D.devices.filter(d => d.enabled), more = D.found.length;
   const row = d => `<div class="ds-row"><div class="ds-row-main"><div class="ds-row-name">${esc(d.name)}</div><div class="ds-label">${d.loc ? `${[placeOf(d), addressOf(d)].filter(Boolean).join(" · ")} · ${ago(d.values.age)}${d.values.distance !== undefined && !d.values.home ? ` · ${km(d.values.distance)} entfernt` : ""}${isOld(d) ? " · " + OLD : ""}` : isOld(d) ? OLD : "Noch keine Position"}${d.track ? `<br>${trackText(d) || "Weg von " + clock(d.track.from) + " bis " + clock(d.track.until)} · ${plural(d.track.points.length, "Punkt", "Punkte")}` : ""}</div></div>
     <div class="wo-btns">${d.loc ? `<button class="ds-btn off" data-show="${esc(d.key)}">Zeigen</button>` : ""}${tracking(d) ? `<button class="ds-btn" data-untrack="${esc(d.key)}">Tracking beenden</button>` : (d.track ? `<button class="ds-btn off" data-wipe="${esc(d.key)}">Weg löschen</button>` : "") + (d.src === "icloud" && D.auth.state === "ok" && !isOld(d) ? `<button class="ds-btn off" data-track="${esc(d.key)}">Verfolgen</button>` : "")}</div></div>`;
   const zoneRows = D.config.zones.map((z, i) => `<div class="ds-row"><div class="ds-row-main"><div class="ds-row-name">${esc(z.name)}</div><div class="ds-label">${i ? "" : "Zuhause · "}Nr. ${z.id} · Radius ${num(z.radius)}\u00a0m</div></div><button class="ds-btn off" data-zone="${z.id}">Ändern</button></div>`).join("");
-  $("m-list").innerHTML = card("Zonen", zoneRows || `<p class="ds-label">Noch keine Zone. Die erste ist dein Zuhause.</p>`) + byPerson(act).map(([p, list]) => card("", `<div class="wo-head"><h2 class="ds-title">${personName(p)}</h2>${list.filter(d => d.loc).length > 1 ? `<button class="ds-btn off" data-person="${esc(p)}">Alle zeigen</button>` : ""}</div>` + list.map(row).join(""))).join("")
+  const visit = p => `an ${p.days} Tagen besucht, zuletzt ${p.ago < 1 ? "heute" : p.ago === 1 ? "gestern" : `vor ${p.ago} Tagen`}`;
+  const placeRows = D.places.map(p => `<div class="ds-row"><div class="ds-row-main"><div class="ds-row-name">${esc(p.address) || "Wiederkehrender Ort"}</div><div class="ds-label">${visit(p)}</div></div><div class="wo-btns"><button class="ds-btn off" data-pshow="${p.id}">Zeigen</button><button class="ds-btn" data-pzone="${p.id}">Als Zone anlegen</button><button class="ds-btn off" data-pskip="${p.id}">Nicht vorschlagen</button></div></div>`).join("");
+  $("m-list").innerHTML = (placeRows ? card("Vorgeschlagene Zonen", placeRows) : "") + card("Zonen", (zoneRows || `<p class="ds-label">Noch keine Zone. Die erste ist dein Zuhause.</p>`) + (D.config.places && D.config.zones.length && !placeRows ? `<p class="ds-hint">Orte, an denen iPhone oder Watch an drei Tagen länger waren, schlägt das Plugin hier als Zone vor.</p>` : "")) + byPerson(act).map(([p, list]) => card("", `<div class="wo-head"><h2 class="ds-title">${personName(p)}</h2>${list.filter(d => d.loc).length > 1 ? `<button class="ds-btn off" data-person="${esc(p)}">Alle zeigen</button>` : ""}</div>` + list.map(row).join(""))).join("")
     + (more || !act.length ? `<p class="ds-label" style="margin-top:12px">${more ? `${more} ${more === 1 ? "weiteres Gerät" : "weitere Geräte"} im Apple-Account nicht ausgewählt.` : "Noch kein Gerät ausgewählt."} <a href="index.php?tab=devices">Geräte auswählen</a></p>` : "");
   root.querySelectorAll("[data-zone]").forEach(b => { b.onclick = () => { if (E) stopEdit(); editZone(Number(b.dataset.zone)); M.el.scrollIntoView({ block: "start" }); }; });
+  const place = b => D.places.find(p => p.id === Number(Object.values(b.dataset)[0])), top = () => M.el.scrollIntoView({ block: "start" });
+  root.querySelectorAll("[data-pshow]").forEach(b => { b.onclick = () => { const p = place(b); M.map.setView([p.lat, p.lon], 16); top(); }; });
+  root.querySelectorAll("[data-pzone]").forEach(b => { b.onclick = () => { if (E) stopEdit(); editZone(0, place(b)); top(); }; });
+  root.querySelectorAll("[data-pskip]").forEach(b => { b.onclick = () => run(b, "place_skip", { id: place(b).id }, "Wird nicht mehr vorgeschlagen"); });
   root.querySelectorAll("[data-track]").forEach(b => { b.onclick = () => askTrack(b.dataset.track); });
   root.querySelectorAll("[data-untrack]").forEach(b => { b.onclick = () => run(b, "track", { key: b.dataset.untrack, minutes: 0 }); });
   root.querySelectorAll("[data-wipe]").forEach(b => { b.onclick = () => run(b, "track_clear", { key: b.dataset.wipe }, "Weg gelöscht"); });
@@ -328,6 +325,10 @@ function presence() {
       ${boxes(r, i)}<div class="wo-btns">${r.key ? `<button class="ds-btn off" data-ring="${esc(r.key)}">Handy klingeln lassen</button>` : ""}<button class="ds-btn off" data-rdel="${i}">Entfernen</button></div>`)).join("")
     + (R.length || D.config.presence.length ? `<div class="wo-btns" style="margin-top:20px"><button class="ds-btn" id="r-save">Speichern</button></div>` : "")
     + card("Oder und Und", `<ul><li><b>Oder</b> (iPhone oder Watch): zu Hause, sobald eines der Geräte da ist. Weg erst, wenn alle weg sind. Ein vergessenes Gerät hält die Person also auf „zu Hause“.</li><li><b>Und</b> (iPhone und Watch): zu Hause nur, wenn alle da sind. Weg, sobald eines weg ist.</li><li><b>Mindestens …:</b> zum Beispiel zwei von drei Geräten.</li><li>${D.config.silent_h ? `Meldet sich ein Gerät ${plural(D.config.silent_h, "Stunde", "Stunden")} nicht, zum Beispiel mit leerem Akku, entscheiden nur die anderen.` : "Verstummte Geräte zählen weiter mit."} Das stellst du in den Einstellungen ein.</li><li>Fehlt die Position eines Geräts und hängt das Ergebnis davon ab, bleibt der letzte Wert stehen.</li></ul>`);
+  if (D.config.presence.length) {
+    root.insertAdjacentHTML("beforeend", card("Protokoll", `<div id="r-log"><p class="ds-label">Wird geladen …</p></div>`));
+    showJournal();
+  }
   const read = () => R.forEach((r, i) => {
     r.name = val("r-name-" + i); r.mode = $("r-mode-" + i).value; if ($("r-count-" + i)) r.count = numval("r-count-" + i);
     r.devices = [...root.querySelectorAll(`[data-dev="${i}"]:checked`)].map(x => x.value);
@@ -349,30 +350,62 @@ function presence() {
 }
 
 // ------------------------------------------------------------------ devices
+const isPhone = d => d.src === "icloud" && /iPhone|Watch/.test((d.match || [])[1] || "");
 function devices() {
-  const phone = d => d.src === "icloud" && /^iPhone/.test((d.match || [])[1] || "");
-  const wlan = d => !d.wifi ? "" : d.wifi.other ? `<br><b>Unter der WLAN-Adresse antwortet ein anderes Gerät.</b> <button class="ds-btn off" data-learn="${esc(d.key)}">Es ist doch dieses iPhone</button>` : `<br>WLAN: ${D.wifi_error ? esc(D.wifi_error) : d.wifi.seen ? "zuletzt gesehen " + ago(Math.max(0, Math.floor((D.now - d.wifi.seen) / 60))) : "noch nicht gesehen"}`;
-  const send = (d, enabled) => Object.assign({ key: d.key, name: val("n-" + d.key), person: val("p-" + d.key), enabled }, phone(d) ? { wifi: val("w-" + d.key) } : {});
-  const row = d => `<div class="ds-row"><span class="ds-dot ${d.enabled ? "" : "off"}"></span>
-    <div class="ds-row-main"><div class="wo-two">${field("Name", input("n-" + d.key, d.name, 'maxlength="40"'))}${field("Person", input("p-" + d.key, d.person, 'maxlength="40" list="wo-people" placeholder="Ohne Person"'))}${phone(d) ? field("WLAN-Adresse", input("w-" + d.key, d.wifi ? d.wifi.ip : "", 'maxlength="15" placeholder="z. B. 192.168.1.50"')) : ""}</div><div class="ds-label">${d.src === "tag" ? "Tag" : esc([(d.match || [])[1], (d.match || [])[2]].filter(Boolean).join(", "))} · Kennung <code>${esc(d.key)}</code> · ${d.enabled ? "aktiv" : "aus"}${isOld(d) ? `<br><b>${OLD}</b>` : ""}${wlan(d)}</div></div>
-    <div class="wo-btns"><button class="ds-btn" data-save="${esc(d.key)}">Speichern</button><button class="ds-btn off" data-toggle="${esc(d.key)}">${d.enabled ? "Ausschalten" : "Einschalten"}</button><button class="ds-btn off" data-del="${esc(d.key)}">Entfernen</button></div></div>`;
-  const grouped = (list, fn) => { const g = byPerson(list); return g.map(([p, l]) => (g.length > 1 || p ? `<h3 class="wo-person">${personName(p)}</h3>` : "") + l.map(fn).join("")).join(""); };
+  const tile = d => {
+    const v = d.values, l = d.loc, k = esc(d.key), w = d.wifi;
+    const info = [v.distance !== undefined && !v.home ? `${km(v.distance)} entfernt` : "", l ? ago(v.age) : "", l ? `auf ${num(v.accuracy)}\u00a0m genau` : ""].filter(Boolean).join(" · ");
+    const akku = v.battery === undefined ? "" : `Akku ${d.src === "tag" ? "etwa " : ""}${v.battery}\u00a0%${v.charging ? ", lädt" : ""}${v.battery_low ? " · <b>bitte laden</b>" : ""}`;
+    const seen = !w ? "" : v.wifi ? "Im WLAN" : D.wifi_error ? esc(D.wifi_error) : w.seen ? "WLAN: zuletzt gesehen " + ago(Math.max(0, Math.floor((D.now - w.seen) / 60))) : "WLAN: noch nicht gesehen";
+    return `<section class="ds-card"><h2 class="ds-title">${esc(d.name)}</h2><div class="wo-place">${d.enabled ? placeOf(d) : "Ausgeschaltet"}</div>${l ? `<a href="index.php?tab=map&amp;device=${k}">${addressOf(d) || "Auf der Karte zeigen"}</a>` : ""}
+      <div class="ds-label">${[isOld(d) ? OLD : "", d.enabled && d.silent && !isOld(d) ? "Meldet sich nicht" : "", seen, trackText(d), info, akku].filter(Boolean).join("<br>")}</div>
+      ${d.sound && d.enabled ? `<div class="wo-btns"><button class="ds-btn off" data-sound="${k}">Ton abspielen</button></div>` : ""}
+      <details><summary>Bearbeiten</summary><div class="wo-edit">${field("Name", input("n-" + d.key, d.name, 'maxlength="40"'))}${field("Person", input("p-" + d.key, d.person, 'maxlength="40" list="wo-people" placeholder="Ohne Person"'))}
+        ${isPhone(d) ? field("WLAN (MAC-Adresse)", input("w-" + d.key, w ? w.macs.join(", ") : "", 'maxlength="90" placeholder="02:11:22:33:44:55" autocapitalize="off" spellcheck="false"'), "Hat das Gerät zwei, trenne sie mit Beistrich. Es zählt trotzdem nur einmal.") + `<div class="wo-btns"><button class="ds-btn off" data-find="${k}">Im WLAN suchen</button></div><div id="f-${k}"></div>` : ""}
+        <div class="ds-label">${d.src === "tag" ? "Tag" : esc([(d.match || [])[1], (d.match || [])[2]].filter(Boolean).join(", "))} · Kennung <code>${k}</code></div>
+        <div class="wo-btns"><button class="ds-btn" data-save="${k}">Speichern</button><button class="ds-btn off" data-toggle="${k}">${d.enabled ? "Ausschalten" : "Einschalten"}</button><button class="ds-btn off" data-del="${k}">Entfernen</button></div></div></details></section>`;
+  };
   const people = [...new Set([...D.devices, ...D.found].map(d => d.person).filter(Boolean))].sort((a, b) => a.localeCompare(b, "de"));
-  const rows = grouped(D.devices, row) + `<datalist id="wo-people">${people.map(p => `<option value="${esc(p)}">`).join("")}</datalist>`;
-  const found = grouped(D.found.map((f, i) => ({ ...f, i })), f => `<div class="ds-row"><div class="ds-row-main"><div class="ds-row-name">${esc(f.name)}</div><div class="ds-label">${esc([f.model, f.owner, f.status].filter(Boolean).join(" · "))}${f.located ? "" : " · ohne Position"}</div></div><button class="ds-btn" data-add="${f.i}">Übernehmen</button></div>`);
-  root.innerHTML = `<h1 class="wo-lead">Geräte</h1>` + (D.auth.state === "ok" ? "" : loginCard())
-    + card("Ausgewählt", D.devices.length ? rows + `<p class="ds-hint">Schreibst du bei mehreren Geräten dieselbe Person, stehen sie in Übersicht und Karte beisammen.</p><p class="ds-hint"><b>WLAN-Adresse</b> (freiwillig): Damit gilt ein iPhone als zu Hause, sobald es im WLAN ist. Du findest sie am iPhone unter Einstellungen → WLAN → Info-Symbol → IP-Adresse. Gib ihm im Router immer dieselbe Adresse und stelle „Private WLAN-Adresse“ nicht auf „Rotierend“. LoxBerry und iPhone müssen im selben Netz sein.</p>` : `<p class="ds-label">Noch nichts ausgewählt. Nur ausgewählte Geräte werden an Loxone gemeldet.</p>`)
-    + (D.auth.state === "ok" ? card("Im Apple-Account gefunden", (found || `<p class="ds-label">${D.polled ? "Keine weiteren Geräte." : "Die Liste wird gerade geladen …"}</p>`)
-      + `<p class="ds-hint">${D.config.family ? "Geräte der Familienfreigabe sind dabei. Übernimm sie nur, wenn die Person davon weiß und einverstanden ist." : "Geräte der Familie erscheinen, wenn du die Familienfreigabe in den Einstellungen einschaltest."}</p>`) : "")
+  const groups = byPerson(D.devices), all = D.found.map((f, i) => ({ ...f, i }));
+  const found = f => `<div class="ds-row"><div class="ds-row-main"><div class="ds-row-name">${esc(f.name)}</div><div class="ds-label">${esc([f.model, f.owner, f.status].filter(Boolean).join(" · "))}${f.located ? "" : " · ohne Position"}${f.old ? `<br><b>${OLD}</b>` : ""}</div></div><button class="ds-btn ${f.old ? "off" : ""}" data-add="${f.i}">${f.old ? "Trotzdem übernehmen" : "Übernehmen"}</button></div>`;
+  const list = l => { const g = byPerson(l); return g.map(([p, x]) => (g.length > 1 || p ? `<h3 class="wo-person">${personName(p)}</h3>` : "") + x.map(found).join("")).join(""); };
+  const now = all.filter(f => !f.old), old = all.filter(f => f.old);
+  root.innerHTML = `<h1 class="wo-lead">${lead()}</h1>${here()}${notices()}`
+    + groups.map(([p, l]) => (groups.length > 1 || p ? `<h2 class="wo-person">${personName(p)}</h2>` : "") + `<div class="wo-devs">${[...l].sort((a, b) => !!a.old - !!b.old || b.enabled - a.enabled).map(tile).join("")}</div>`).join("") + `<datalist id="wo-people">${people.map(p => `<option value="${esc(p)}">`).join("")}</datalist>`
+    + (D.devices.some(d => d.enabled) ? `<div class="wo-btns" style="margin-top:20px"><button class="ds-btn" id="o-poll">Jetzt abfragen</button><span class="ds-label">${D.polled ? "Letzte Abfrage " + ago(Math.floor((D.now - D.polled) / 60)) + `, sonst alle ${D.pause}\u00a0min` + (D.pause > D.config.interval && !D.error ? D.all_home ? " (alle zu Hause)" : " (nachts)" : "") : ""}</span></div>` : "")
+    + (D.auth.state === "ok" ? card("Im Apple-Account gefunden", (list(now) || `<p class="ds-label">${!D.polled ? "Die Liste wird gerade geladen …" : D.devices.length ? "Keine weiteren Geräte." : "Keine Geräte."}</p>`)
+      + (old.length ? `<details><summary>Alte Geräte (${old.length})</summary>${list(old)}<p class="ds-hint" style="margin-top:8px">Sie sind nicht erreichbar, haben keine Position aus den letzten sieben Tagen, und die Person benützt ein anderes Gerät dieser Art. Ganz weg sind sie erst, wenn die Person sie am iPhone unter Einstellungen → eigener Name aus dem Account entfernt.</p></details>` : "")
+      + `<p class="ds-hint">${D.config.family ? "Geräte der Familienfreigabe sind dabei. Übernimm sie nur, wenn die Person davon weiß und einverstanden ist." : "Geräte der Familie erscheinen, wenn du die Familienfreigabe in den Einstellungen einschaltest."} Nur übernommene Geräte werden an Loxone gemeldet.</p>`) : "")
     + tagCard();
-  bindLogin();
+  bindNotices();
   bindTags();
+  on("o-poll", b => run(b, "poll"));
   const get = k => D.devices.find(d => d.key === k);
-  root.querySelectorAll("[data-save]").forEach(b => { b.onclick = () => run(b, "save_device", send(get(b.dataset.save), get(b.dataset.save).enabled)); });
+  const send = (d, enabled) => Object.assign({ key: d.key, name: val("n-" + d.key), person: val("p-" + d.key), enabled }, isPhone(d) ? { wifi: val("w-" + d.key) } : {});
+  root.querySelectorAll("[data-sound]").forEach(b => { b.onclick = () => run(b, "sound", { key: b.dataset.sound }); });
+  root.querySelectorAll("[data-find]").forEach(b => { b.onclick = () => findWifi(b, b.dataset.find); });
+  root.querySelectorAll("[data-save]").forEach(b => { b.onclick = async () => { const d = get(b.dataset.save); b.disabled = true; const r = await api("save_device", send(d, d.enabled)); b.disabled = false; if (r.ok) { dirty = false; toast("Gespeichert"); load(); } }; });
   root.querySelectorAll("[data-toggle]").forEach(b => { b.onclick = () => run(b, "save_device", send(get(b.dataset.toggle), !get(b.dataset.toggle).enabled)); });
-  root.querySelectorAll("[data-learn]").forEach(b => { b.onclick = () => run(b, "wifi_learn", { key: b.dataset.learn }); });
   root.querySelectorAll("[data-add]").forEach(b => { b.onclick = () => run(b, "add_device", { id: D.found[b.dataset.add].id }, "Übernommen"); });
   root.querySelectorAll("[data-del]").forEach(b => { b.onclick = () => { const d = get(b.dataset.del); if (confirm(`${d.name} entfernen?${d.src === "tag" ? "\n\nDer Schlüssel des Tags wird gelöscht. Bewahre die Schlüsseldatei auf, falls du ihn wieder eintragen willst." : ""}`)) run(b, "delete_device", { key: d.key }, "Entfernt"); }; });
+}
+// phones in the home network, to choose from
+async function findWifi(b, key) {
+  const box = $("f-" + key);
+  b.disabled = true; dirty = true;
+  box.innerHTML = `<p class="ds-label">Suche läuft, etwa 10 Sekunden. Das Handy soll dabei wach und im WLAN sein.</p>`;
+  const r = await api("wifi_find");
+  b.disabled = false;
+  if (!r.ok) { box.innerHTML = ""; return; }
+  const row = x => `<div class="ds-row"><div class="ds-row-main"><div class="ds-row-name">${x.viewer ? "Das Gerät, mit dem du diese Seite ansiehst" : x.phone ? "iPhone oder iPad" : "Vermutlich Handy oder Uhr"}</div><div class="ds-label"><code>${esc(x.mac)}</code> · ${esc(x.ip)}${x.used ? " · gehört zu " + esc(x.used) : ""}</div></div>${x.used ? "" : `<button class="ds-btn off" data-mac="${esc(x.mac)}">Eintragen</button>`}</div>`;
+  const sure = r.rows.filter(x => x.viewer || x.phone), other = r.rows.filter(x => !x.viewer && !x.phone);
+  box.innerHTML = (sure.map(row).join("") || `<p class="ds-label">Kein iPhone gefunden. Entsperre es und suche noch einmal.</p>`) + (other.length ? `<details><summary>Weitere (${other.length})</summary>${other.map(row).join("")}</details>` : "")
+    + `<p class="ds-hint">Am sichersten: Öffne diese Seite auf dem Handy selbst, dann steht es ganz oben. Sonst vergleiche mit der WLAN-Adresse am iPhone unter Einstellungen → WLAN → Info-Symbol. „Private WLAN-Adresse“ darf dort nicht auf „Rotierend“ stehen.</p>`;
+  box.querySelectorAll("[data-mac]").forEach(m => { m.onclick = () => {
+    const f = $("w-" + key), have = f.value.split(/[\s,;]+/).filter(Boolean);
+    if (!have.includes(m.dataset.mac)) f.value = [...have, m.dataset.mac].join(", ");
+    m.disabled = true; toast("Eingetragen, jetzt noch speichern");
+  }; });
 }
 function tagCard() {
   const t = D.tags;
@@ -432,21 +465,76 @@ function zones() {
 }
 
 // ------------------------------------------------------------------ Loxone
-const FIELDS = [["home", "1 = zu Hause, 0 = nicht zu Hause"], ["zone", "Nummer der Zone, 0 = unterwegs, -1 = unbekannt"], ["distance", "Entfernung von zu Hause in km"], ["battery", "Akku in %"], ["charging", "1 = lädt (nicht bei Tags)"], ["battery_low", "1 = Akku schwach, zu Hause und lädt nicht (iPhone und Watch)"], ["wifi", "1 = im WLAN, nur mit WLAN-Adresse"], ["accuracy", "Genauigkeit in m"], ["age", "Alter der Position in min"], ["online", "1 = Gerät erreichbar (nicht bei Tags)"], ["zone_name", "Name der Zone, nur MQTT"], ["name", "Name des Geräts, nur MQTT"], ["lat", "Breitengrad, nur wenn eingeschaltet"], ["lon", "Längengrad, nur wenn eingeschaltet"]];
+const FIELDS = [["home", "1 = zu Hause, 0 = nicht zu Hause"], ["zone", "Nummer der Zone, 0 = unterwegs, -1 = unbekannt"], ["distance", "Entfernung von zu Hause in km"], ["battery", "Akku in %"], ["charging", "1 = lädt (nicht bei Tags)"], ["battery_low", "1 = Akku schwach, zu Hause und lädt nicht (iPhone und Watch)"], ["wifi", "1 = im WLAN, nur mit eingetragener MAC-Adresse"], ["accuracy", "Genauigkeit in m"], ["age", "Alter der Position in min"], ["online", "1 = Gerät erreichbar (nicht bei Tags)"], ["zone_name", "Name der Zone, nur MQTT"], ["name", "Name des Geräts, nur MQTT"], ["lat", "Breitengrad, nur wenn eingeschaltet"], ["lon", "Längengrad, nur wenn eingeschaltet"]];
+// who came and went, newest first
+let who = "", LOG_MORE = false;
+async function showJournal() {
+  const r = await api("journal"), box = $("r-log");
+  if (!r.ok || !box) return;
+  if (!r.days) { box.innerHTML = `<p class="ds-label">Das Protokoll ist aus. Du schaltest es in den <a href="index.php?tab=settings">Einstellungen</a> ein.</p>`; return; }
+  const name = k => (D.config.presence.find(p => p.key === k) || { name: k }).name;
+  const day = ts => new Date(ts * 1000).toLocaleDateString("de-AT", { weekday: "long", day: "numeric", month: "long" });
+  const long = s => s < 5400 ? `${Math.max(1, Math.round(s / 60))}\u00a0min` : s < 172800 ? `${num(s / 3600, 1)}\u00a0h` : plural(Math.round(s / 86400), "Tag", "Tage");
+  // how long: from the arrival at the same place to the departure
+  const stayed = i => { const x = r.rows[i], a = x.come ? null : r.rows.slice(i + 1).find(y => y.who === x.who && y.zone === x.zone); return a && a.come ? ` · war ${long(x.ts - a.ts)} dort` : ""; };
+  const rows = r.rows.map((x, i) => ({ ...x, stay: stayed(i) })).filter(x => !who || x.who === who), shown = LOG_MORE ? rows : rows.slice(0, 20);
+  let last = "";
+  box.innerHTML = (D.config.presence.length > 1 ? `<div class="wo-grid">${field("Person", `<select class="ds-input" id="j-who"><option value="">Alle</option>${D.config.presence.map(p => `<option value="${esc(p.key)}" ${p.key === who ? "selected" : ""}>${esc(p.name)}</option>`).join("")}</select>`)}</div>` : "")
+    + (shown.map(x => { const d = day(x.ts), h = d === last ? "" : `<h3 class="wo-person">${d}</h3>`; last = d; return `${h}<div class="ds-row"><div class="ds-row-main"><div class="ds-row-name">${esc(name(x.who))} ${x.come ? "angekommen" : "gegangen"}: ${esc(x.name)}</div><div class="ds-label">${clock(x.ts)}${x.stay}</div></div></div>`; }).join("") || `<p class="ds-label">Noch kein Eintrag. Der erste kommt, wenn jemand in einer Zone ankommt oder sie verlässt.</p>`)
+    + `<div class="wo-btns" style="margin-top:12px">${rows.length > shown.length ? `<button class="ds-btn off" id="j-more">Alle ${rows.length} zeigen</button>` : ""}${r.rows.length ? `<button class="ds-btn off" id="j-clear">Protokoll löschen</button>` : ""}</div>
+    <p class="ds-hint">Die Uhrzeit ist der Moment, in dem das Plugin es bemerkt hat, meist einige Minuten später. Einträge bleiben ${plural(r.days, "Tag", "Tage")}.</p>`;
+  if ($("j-who")) $("j-who").onchange = e => { who = e.target.value; e.target.blur(); showJournal(); };
+  on("j-more", () => { LOG_MORE = true; showJournal(); });
+  on("j-clear", async () => { if (confirm("Das ganze Protokoll löschen? Das lässt sich nicht rückgängig machen.") && (await api("journal_clear")).ok) { toast("Gelöscht"); showJournal(); } });
+}
 function loxone() {
   const c = D.config, p = esc(c.mqtt.prefix), k = esc((D.devices.find(d => d.enabled) || { key: "iphone" }).key), base = `${location.protocol}//${location.host}/plugins/${location.pathname.split("/").slice(-2)[0]}/trigger.php`;
   root.innerHTML = `<h1 class="wo-lead">Loxone</h1>
+    ${card("Übertragung", `<p>Ein Weg reicht: MQTT, wenn das MQTT-Gateway schon läuft, sonst UDP.</p>${check("s-mq", c.mqtt.enabled, "MQTT")}<div class="wo-grid">${field("MQTT-Thema", input("s-pre", c.mqtt.prefix))}</div>
+      ${check("s-udp", c.udp.enabled, "UDP direkt an den Miniserver")}<div class="wo-grid">${field("Miniserver", `<select class="ds-input" id="s-ms">${Object.keys(MINISERVERS).map(n => `<option value="${esc(n)}" ${n === c.udp.ms ? "selected" : ""}>${esc(MINISERVERS[n])}</option>`).join("")}</select>`)}${field("UDP-Port", input("s-port", c.udp.port, 'type="number" min="1024" max="65535"'))}</div>
+      <div id="u-check"><p class="ds-label">Port wird geprüft …</p></div>
+      <div class="wo-btns"><button class="ds-btn" id="u-save">Speichern</button></div>
+      <details><summary>Verwendete UDP-Ports</summary><div id="u-known"></div></details>`)}
     ${card("Werte empfangen", `<p>Lade die passende Vorlage und importiere sie in Loxone Config als virtuellen UDP-Eingang. Sie enthält alle ausgewählten Geräte und die Personen aus „Anwesenheit“.</p>
       <div class="wo-btns"><a class="ds-btn ${c.mqtt.enabled ? "" : "off"}" data-ajax="false" download href="ajax.php?action=template&amp;kind=mqtt">Vorlage für MQTT</a><a class="ds-btn ${c.udp.enabled ? "" : "off"}" data-ajax="false" download href="ajax.php?action=template&amp;kind=udp">Vorlage für UDP</a></div>
       <p class="ds-label">MQTT ${c.mqtt.enabled ? (D.mqtt.connected ? "ist verbunden" : "ist getrennt. " + esc(D.mqtt.error)) : "ist aus"}, UDP ${c.udp.enabled ? (D.udp_error ? "meldet: " + esc(D.udp_error) : "ist an") : "ist aus"}. Beim MQTT-Gateway von LoxBerry 4 musst du <code>${p}/#</code> selbst als Abonnement eintragen.</p>
       <div class="wo-scroll"><table><tr><th>MQTT-Thema</th><th>UDP</th><th>Bedeutung</th></tr>${FIELDS.map(f => `<tr><td><code>${p}/${k}/${f[0]}</code></td><td>${/name/.test(f[0]) ? "" : `<code>${k} ${f[0]}=</code>`}</td><td>${f[1]}</td></tr>`).join("")}
-      ${D.config.presence.map(r => `<tr><td><code>${p}/presence/${esc(r.key)}</code></td><td><code>presence ${esc(r.key)}=</code></td><td>1 = ${esc(r.name)} ist zu Hause</td></tr><tr><td><code>${p}/presence/${esc(r.key)}/coming</code></td><td><code>presence ${esc(r.key)} coming=</code></td><td>1 = ${esc(r.name)} kommt gerade heim</td></tr>`).join("")}${D.config.presence.length ? `<tr><td><code>${p}/presence/anyone</code></td><td><code>presence anyone=</code></td><td>1 = jemand ist zu Hause, 0 = alle sind weg</td></tr>` : ""}
+      ${D.config.presence.map(r => `<tr><td><code>${p}/presence/${esc(r.key)}</code></td><td><code>presence ${esc(r.key)}=</code></td><td>1 = ${esc(r.name)} ist zu Hause</td></tr><tr><td><code>${p}/presence/${esc(r.key)}/coming</code></td><td><code>presence ${esc(r.key)} coming=</code></td><td>1 = ${esc(r.name)} kommt gerade heim</td></tr>`).join("")}${D.config.presence.slice(0, 1).map(r => D.config.zones.map(z => [["arrived", "kommt an"], ["left", "geht"]].map(([w, t]) => `<tr><td><code>${p}/presence/${esc(r.key)}/zone${z.id}/${w}</code></td><td><code>presence ${esc(r.key)} zone${z.id} ${w}=</code></td><td>Kurz 1 = ${esc(r.name)} ${t}: ${esc(z.name)}${D.config.presence.length > 1 ? ", ebenso für die anderen" : ""}</td></tr>`).join("")).join("")).join("")}${D.config.presence.length ? `<tr><td><code>${p}/presence/anyone</code></td><td><code>presence anyone=</code></td><td>1 = jemand ist zu Hause, 0 = alle sind weg</td></tr>` : ""}
       <tr><td><code>${p}/service/login</code></td><td><code>service login=</code></td><td>1 = neue Anmeldung nötig</td></tr><tr><td><code>${p}/service/error</code></td><td><code>service error=</code></td><td>1 = Apple antwortet nicht</td></tr></table></div>`)}
     ${card("Befehle senden", `<p>Loxone kann eine Abfrage auslösen und ein Gerät klingeln lassen, zum Beispiel über einen Taster „Handy suchen“.</p>
       <div class="wo-btns"><a class="ds-btn" data-ajax="false" download href="ajax.php?action=template&amp;kind=out">Vorlage für Befehle</a></div>
       <p class="ds-label">Per HTTP:<br><code>${esc(base)}?key=${esc(c.trigger_key)}&amp;do=sound&amp;device=${k}</code><br><code>${esc(base)}?key=${esc(c.trigger_key)}&amp;do=refresh</code></p>
       <p class="ds-label">Per MQTT: <code>${p}/${k}/cmd/sound</code> oder <code>${p}/${k}/cmd/refresh</code> mit dem Wert 1</p>${c.presence.length ? `<p class="ds-label">Handy einer Person suchen, es klingelt ihr aktuelles iPhone:<br><code>${esc(base)}?key=${esc(c.trigger_key)}&amp;do=sound&amp;person=${esc(c.presence[0].key)}</code><br><code>${p}/presence/${esc(c.presence[0].key)}/cmd/sound</code> mit dem Wert 1</p>` : ""}`)}
     ${card("Wofür es taugt", `<p>Die Werte kommen mit einigen Minuten Verzögerung. Gut für „Alle sind weg“, Heizungsabsenkung, Akku-Warnung und Handysuche. <b>Öffne damit keine Türen oder Tore und schalte keine Alarmanlage unscharf.</b></p>`)}`;
+  bindTransfer();
+}
+// which UDP port is free? Asks LoxBerry, the other plugins and the project on the Miniserver
+function bindTransfer() {
+  let seq = 0, timer = 0;
+  const look = async refresh => {
+    const my = ++seq, port = numval("s-port"), box = $("u-check");
+    if (!(port >= 1024 && port <= 65535)) { box.innerHTML = `<div class="wo-warn">Der Port muss zwischen 1024 und 65535 liegen.</div>`; return; }
+    const r = await api("udp_check", { port, ms: $("s-ms").value, refresh: refresh === true });
+    if (my !== seq || !$("u-check")) return;
+    if (!r.ok) { box.innerHTML = ""; return; }
+    const read = r.projects.some(p => p.file), names = r.conflicts.map(k => `${k.source}, ${k.what}`);
+    box.innerHTML = names.length ? `<div class="wo-warn"><b>Port ${port} wird schon verwendet:</b> ${esc(names.join("; "))}. Senden beide, vermischen sich die Werte.<div class="wo-btns" style="margin-top:8px"><button class="ds-btn" id="u-free">Freien Port ${r.suggest} übernehmen</button></div></div>`
+      : `<div class="wo-note"><b>Port ${port} ist frei</b>, laut LoxBerry${read ? " und Loxone-Projekt" : ""}.${r.input ? " Der passende Eingang ist in Loxone schon angelegt." : ""}${read ? "" : " Das Loxone-Projekt konnte nicht gelesen werden, Einzelheiten unter „Verwendete UDP-Ports“."}</div>`;
+    on("u-free", () => { $("s-port").value = r.suggest; dirty = true; look(); });
+    const day = f => { const d = /_(\d{4})(\d\d)(\d\d)(\d\d)(\d\d)/.exec(f); return d ? `${d[3]}.${d[2]}.${d[1]}, ${d[4]}:${d[5]}` : ""; };
+    $("u-known").innerHTML = `<ul>${r.projects.map(p => `<li>${esc(p.name)}: ${p.file ? `Projekt vom ${day(p.file)} mit ${plural(p.count, "UDP-Eingang", "UDP-Eingängen")}` : ""} ${esc(p.error)}</li>`).join("")}</ul><div class="wo-btns" style="margin:8px 0"><button class="ds-btn off" id="u-read">Vom Miniserver neu auslesen</button></div>
+      <div class="wo-scroll"><table><tr><th>Port</th><th>Verwendet von</th></tr>${r.known.map(k => `<tr><td>${k.port === port ? `<b>${k.port}</b>` : k.port}</td><td>${esc(k.source)}<br><span class="ds-hint">${esc(k.what)}</span></td></tr>`).join("")}</table></div>`;
+    on("u-read", b => { b.disabled = true; look(true); });
+  };
+  $("s-port").oninput = () => { clearTimeout(timer); timer = setTimeout(look, 500); };
+  $("s-ms").onchange = look;
+  on("u-save", async b => {
+    b.disabled = true;
+    const r = await api("save_transfer", { mqtt: { enabled: $("s-mq").checked, prefix: val("s-pre") }, udp: { enabled: $("s-udp").checked, ms: $("s-ms").value, port: numval("s-port") } });
+    b.disabled = false;
+    if (r.ok) { dirty = false; toast("Gespeichert"); load(); }
+  });
+  look();
 }
 
 // ------------------------------------------------------------------ settings
@@ -457,20 +545,19 @@ function settings() {
       ${check("s-loc", c.locate, "Geräte bei jeder Abfrage neu orten", "Genauer und aktueller, kostet auf den Geräten etwas Akku. Ohne Haken kommt die letzte Position, die Apple kennt.")}
       ${check("s-fam", c.family, "Geräte der Familienfreigabe anzeigen", "Übernimm Geräte anderer nur mit deren Einverständnis.")}
       ${check("s-co", c.coords, "Genaue Koordinaten an Loxone und MQTT senden", "Ohne Haken gehen nur Zone und Entfernung hinaus. Den MQTT-Broker können auch andere Plugins mitlesen.")}
-      ${check("s-ad", c.address, "Anschrift anzeigen", "Für Geräte außerhalb der Zonen. Dafür schickt der LoxBerry deren Position an OpenStreetMap, ohne Namen von Gerät oder Person. Die Anschrift steht nur im Plugin, nicht in Loxone.")}`)}
-    ${card("Seltener abfragen", `${check("s-sv", c.saver.enabled, "Akku der Geräte schonen", "Sind alle zu Hause oder ist es Nacht, fragt das Plugin seltener ab. Wer weggeht, wird dann später bemerkt; mit WLAN-Adresse unter „Geräte“ meist nach etwa 10 Minuten.")}
+      ${check("s-ad", c.address, "Anschrift anzeigen", "Für Geräte außerhalb der Zonen. Dafür schickt der LoxBerry deren Position an OpenStreetMap, ohne Namen von Gerät oder Person. Die Anschrift steht nur im Plugin, nicht in Loxone.")}
+      ${check("s-pl", c.places, "Wiederkehrende Orte als Zone vorschlagen", "Dafür merkt sich das Plugin 60 Tage lang, wo iPhones und Watches länger als 20 Minuten waren, ohne Namen und nur auf dem LoxBerry. Ausschalten löscht diese Orte.")}`)}
+    ${card("Seltener abfragen", `${check("s-sv", c.saver.enabled, "Akku der Geräte schonen", "Sind alle zu Hause oder ist es Nacht, fragt das Plugin seltener ab. Wer weggeht, wird dann später bemerkt; mit MAC-Adresse unter „Geräte“ meist nach etwa 10 Minuten.")}
       <div class="wo-grid">${field("Abstand in min daheim", input("s-svh", c.saver.home, 'type="number" min="2" max="240"'))}${field("Abstand in min nachts", input("s-svn", c.saver.night, 'type="number" min="2" max="240"'))}${field("Nacht von", input("s-svf", c.saver.from, 'type="time"'))}${field("Nacht bis", input("s-svt", c.saver.to, 'type="time"'))}</div>`)}
     ${card("Akku-Warnung", `${check("s-ba", c.battery.enabled, "Warnen, wenn iPhone oder Watch zu Hause nicht lädt", "Loxone bekommt je Gerät den Wert „battery_low“, zum Beispiel für eine Push-Nachricht.")}
       <div class="wo-grid">${field("Akku unter %", input("s-bab", c.battery.below, 'type="number" min="5" max="80"'))}${field("Von", input("s-baf", c.battery.from, 'type="time"'))}${field("Bis", input("s-bat", c.battery.to, 'type="time"'))}</div>`)}
-    ${card("Anwesenheit", `<div class="wo-grid">${field("Verstummte Geräte nicht mitzählen nach Stunden", input("s-si", c.silent_h, 'type="number" min="0" max="48"'), "0 = immer mitzählen. Meldet sich kein Gerät der Person, bleibt der letzte Wert stehen.")}</div>`)}
-    ${card("Übertragung", `${check("s-mq", c.mqtt.enabled, "MQTT")}<div class="wo-grid">${field("MQTT-Thema", input("s-pre", c.mqtt.prefix))}</div>
-      ${check("s-udp", c.udp.enabled, "UDP direkt an den Miniserver")}<div class="wo-grid">${field("Miniserver", `<select class="ds-input" id="s-ms">${Object.keys(MINISERVERS).map(n => `<option value="${esc(n)}" ${n === c.udp.ms ? "selected" : ""}>${esc(MINISERVERS[n])}</option>`).join("")}</select>`)}${field("UDP-Port", input("s-port", c.udp.port, 'type="number" min="1024" max="65535"'))}</div>
-      <div class="wo-btns"><button class="ds-btn" id="s-save">Speichern</button></div>`)}
+    ${card("Anwesenheit", `<div class="wo-grid">${field("Verstummte Geräte nicht mitzählen nach Stunden", input("s-si", c.silent_h, 'type="number" min="0" max="48"'), "0 = immer mitzählen. Meldet sich kein Gerät der Person, bleibt der letzte Wert stehen.")}${field("Protokoll Kommen und Gehen, Tage", input("s-jo", c.journal, 'type="number" min="0" max="365"'), "0 = aus. Ausschalten löscht das Protokoll.")}</div>`)}
+    <div class="wo-btns" style="margin-top:20px"><button class="ds-btn" id="s-save">Speichern</button></div>
     ${card("Apple-Account", a.state === "ok" ? `<p>Angemeldet als ${esc(a.user)}. Das Passwort ist ${a.stored ? "gespeichert" : "nicht gespeichert"}.</p><div class="wo-btns"><button class="ds-btn off" id="s-out">Abmelden</button></div>` : `<p>Nicht angemeldet.</p><div class="wo-btns"><a class="ds-btn" href="index.php">Zur Anmeldung</a></div>`)}
     ${backupCard()}
     ${serviceCard()}`;
   bindBackup();
-  on("s-save", b => run(b, "save_settings", { interval: numval("s-int"), tag_interval: numval("s-tag"), locate: $("s-loc").checked, family: $("s-fam").checked, coords: $("s-co").checked, address: $("s-ad").checked, silent_h: numval("s-si"), saver: { enabled: $("s-sv").checked, home: numval("s-svh"), night: numval("s-svn"), from: val("s-svf"), to: val("s-svt") }, battery: { enabled: $("s-ba").checked, below: numval("s-bab"), from: val("s-baf"), to: val("s-bat") }, mqtt: { enabled: $("s-mq").checked, prefix: val("s-pre") }, udp: { enabled: $("s-udp").checked, ms: $("s-ms").value, port: numval("s-port") } }));
+  on("s-save", b => run(b, "save_settings", { interval: numval("s-int"), tag_interval: numval("s-tag"), locate: $("s-loc").checked, family: $("s-fam").checked, coords: $("s-co").checked, address: $("s-ad").checked, silent_h: numval("s-si"), journal: numval("s-jo"), saver: { enabled: $("s-sv").checked, home: numval("s-svh"), night: numval("s-svn"), from: val("s-svf"), to: val("s-svt") }, battery: { enabled: $("s-ba").checked, below: numval("s-bab"), from: val("s-baf"), to: val("s-bat") }, places: $("s-pl").checked }));
   on("s-out", b => { if (confirm("Bei Apple abmelden? Die Sitzung und ein gespeichertes Passwort werden gelöscht, die Geräteauswahl bleibt.")) run(b, "logout", {}, "Abgemeldet"); });
   bindService();
 }
@@ -534,12 +621,6 @@ function bindService() {
   on("v-log", show("")); on("v-slog", show("setup"));
 }
 
-// ------------------------------------------------------------------ help
-async function help() {
-  const r = await fetch("hilfe.html");
-  root.innerHTML = r.ok ? await r.text() : "Hilfe nicht gefunden";
-}
-
 async function load() {
   D = await api("get");
   if (!D.ok) {
@@ -548,11 +629,10 @@ async function load() {
     bindService();
     return;
   }
-  ({ overview, map, presence, devices, zones, loxone, settings })[TAB]();
+  ({ map, presence, devices, zones, loxone, settings })[TAB]();
 }
-if (TAB === "help") help();
-else {
+if (TAB !== "help") {
   load();
   // refreshes by itself, but never while somebody is typing or reading a log
-  setInterval(() => { const f = document.activeElement, o = $("v-out"); if (!dirty && !document.hidden && !(f && root.contains(f) && /INPUT|SELECT/.test(f.tagName)) && !(o && !o.hidden)) load(); }, 15000);
+  setInterval(() => { const f = document.activeElement, o = $("v-out"); if (!dirty && !document.hidden && !(f && root.contains(f) && /INPUT|SELECT/.test(f.tagName)) && !(o && !o.hidden) && !root.querySelector("details[open]")) load(); }, 15000);
 }

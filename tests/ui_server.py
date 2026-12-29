@@ -31,7 +31,27 @@ def moving(locate):
 
 S.cloud.poll = moving
 woist.wifi.ANSWER_S, woist.wifi.EVERY_S = 0, 3
-woist.wifi.knock, woist.wifi.answered = lambda ips: None, lambda: {"192.168.1.50": "02:00:00:00:00:01"}
+woist.wifi.knock, woist.wifi.answered = lambda ips: None, lambda: {"02:00:00:00:00:01": "192.168.1.50", "02:00:00:00:00:02": "192.168.1.51", "02:00:00:00:00:03": "192.168.1.52", "00:11:22:33:44:55": "192.168.1.2"}
+woist.wifi.network, woist.wifi.phones = lambda: ["192.168.1.1"], lambda ips: {"192.168.1.50", "192.168.1.51"}
+woist.projekt.miniservers = lambda g: {"1": {"name": "Haus", "base": "http://192.0.2.9", "auth": "x"}}
+woist.projekt.read = lambda m, old: {"datei": "sps_1_20261229120000.zip", "ein": [[7073, "Heizung"]], "aus": []}
+today = woist.datetime.date.today().toordinal()
+S.places = [{"id": 1, "lat": 48.2325, "lon": 16.41, "days": [today - 1, today - 3, today - 8, today - 9], "skip": False}]
+now = int(time.time())
+save = S.op_save_presence
+
+
+def with_demo(q):
+    out = save(q)
+    if not S.journal:
+        S.journal = list(DEMO)
+        S.save_journal()
+    return out
+
+
+S.op_save_presence = with_demo
+DEMO = [{"ts": now - 90000, "who": "anna", "zone": 1, "name": "Zuhause", "come": False}, {"ts": now - 88000, "who": "anna", "zone": 2, "name": "Arbeit", "come": True}, {"ts": now - 61000, "who": "anna", "zone": 2, "name": "Arbeit", "come": False},
+                  {"ts": now - 59500, "who": "anna", "zone": 1, "name": "Zuhause", "come": True}, {"ts": now - 7000, "who": "bert", "zone": 1, "name": "Zuhause", "come": True}, {"ts": now - 2000, "who": "bert", "zone": 1, "name": "Zuhause", "come": False}]
 for t in (S.cloud_loop, S.tag_loop, S.address_loop, S.wifi_loop):
     threading.Thread(target=t, daemon=True).start()
 
@@ -52,8 +72,11 @@ class H(BaseHTTPRequestHandler):
         u = urlparse(self.path)
         q = {k: v[0] for k, v in parse_qs(u.query).items()}
         if u.path in ("/", "/index.php"):
-            return self.send("<!doctype html><html lang=de><meta charset=utf-8><meta name=viewport content='width=device-width'><title>Wo ist?</title><link rel=stylesheet href=ui.css><nav>%s</nav><div id=wo-app class=ds-page><div id=wo-root></div></div><div id=wo-toast></div>"
-                             "<script>const TAB=%s;const MINISERVERS={'1':'Haus'};</script>%s<script src=ui.js></script>" % (" ".join("<a href='index.php?tab=%s'>%s</a>" % (t, t) for t in ("overview", "map", "presence", "devices", "zones", "loxone", "settings", "help")), json.dumps(q.get("tab", "overview")), "<link rel=stylesheet href=leaflet.css><script src=leaflet.js></script>" if q.get("tab") == "map" else ""), "text/html")
+            tab = q.get("tab", "map")
+            with open(os.path.join(WEB, "..", "..", "templates", "de", "help.html"), encoding="utf-8") as f:
+                body = f.read() if tab == "help" else ""
+            return self.send("<!doctype html><html lang=de><meta charset=utf-8><meta name=viewport content='width=device-width'><title>Wo ist?</title><link rel=stylesheet href=ui.css><nav>%s</nav><div id=wo-app class=ds-page><div id=wo-root>%s</div></div><div id=wo-toast></div>"
+                             "<script>const TAB=%s;const MINISERVERS={'1':'Haus'};</script>%s<script src=ui.js></script>" % (" ".join("<a href='index.php?tab=%s'>%s</a>" % (t, t) for t in ("map", "devices", "presence", "zones", "loxone", "settings")), body, json.dumps(tab), "<link rel=stylesheet href=leaflet.css><script src=leaflet.js></script>" if tab == "map" else ""), "text/html")
         if u.path == "/ajax.php":
             return self.send(S.handle(dict(q, base="http://192.0.2.1")).get("xml", ""), "application/xml")
         f = os.path.join(WEB, os.path.basename(u.path))

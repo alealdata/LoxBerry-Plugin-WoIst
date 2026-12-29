@@ -7,6 +7,7 @@ Known UDP ports ("Who else sends to this Miniserver port?"):
 - Miniserver itself (7070/7071/7090/7091/7700/7777 are used by Loxone)
 - LoxBerry MQTT Gateway: config/system/mqttgateway.json Main.udpport (to the Miniserver, default 11883)
   and general.json Mqtt.Udpinport (UDP-In on the LoxBerry, default 11884)
+- the project stored on the Miniserver: virtual UDP inputs and outputs (projekt.py)
 - Shelly Manager (shellymgr): device targets data/plugins/shellymgr/udp_ports.json ("ip:port") and the
   virtual UDP inputs read from the Loxone project (config shelly.json "loxone_ports")
 - Stellantis (stellantis): udp_port (to the Miniserver), udp_cmd_port (UDP-In on the LoxBerry)
@@ -201,10 +202,19 @@ def known_ports(lbhome, own_folder):
     return out
 
 
+def with_projects(known, projects):
+    """add what the projects on the Miniservers contain: {address: {"ein": [[port, name]], "aus": [[address, port]]}}; replaces what the Shelly Manager read from a file"""
+    out = [k for k in known if not (k["source"] == "Loxone-Projekt" and k["ms"] in projects)]
+    for ip, p in projects.items():
+        out += [{"port": port, "ms": ip, "side": "miniserver", "source": "Loxone-Projekt", "what": "UDP-Eingang „%s“" % name} for port, name in p.get("ein") or []]
+        out += [{"port": port, "ms": host, "side": "ziel", "source": "Loxone-Projekt", "what": "UDP-Ausgang"} for host, port in p.get("aus") or []]
+    return out
+
+
 def own_input(k):
     """a virtual UDP input in the Loxone project that is obviously meant for this plugin"""
     w = k["what"].lower()
-    return k["source"] == "Loxone-Projekt" and ("wo ist" in w or "woist" in w)
+    return k["source"] == "Loxone-Projekt" and ("wo ist" in w or "woist" in w) and "mqtt" not in w
 
 
 def conflicts(known, port, ms_ip=""):

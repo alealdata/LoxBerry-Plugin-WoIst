@@ -8,6 +8,7 @@ The web pages talk to the service over a unix socket (one JSON line there, one b
 Only the service writes settings.
 """
 import argparse
+import datetime
 import json
 import os
 import re
@@ -18,6 +19,7 @@ import subprocess
 import sys
 import threading
 import time
+from urllib.parse import urlsplit
 from xml.sax.saxutils import quoteattr
 
 BINDIR = os.path.dirname(os.path.abspath(__file__))
@@ -25,13 +27,16 @@ sys.path.insert(0, BINDIR)
 import address  # noqa: E402
 import backup  # noqa: E402
 import geo  # noqa: E402
+import journal  # noqa: E402
+import places  # noqa: E402
 import presence  # noqa: E402
+import projekt  # noqa: E402
 import tags as tagmod  # noqa: E402
 import udp  # noqa: E402
 import wifi  # noqa: E402
 from cloud import Cloud, NeedCode, NeedLogin, Temporary  # noqa: E402
 
-VERSION = "0.4.0"
+VERSION = "0.5.0"
 FOLDER = os.path.basename(BINDIR)
 LBHOME = os.environ.get("LBHOMEDIR") or os.path.abspath(os.path.join(BINDIR, "..", "..", ".."))
 CFG_FILE = os.path.join(LBHOME, "config", "plugins", FOLDER, "woist.json")
@@ -42,22 +47,26 @@ GENERAL_JSON = os.path.join(LBHOME, "config", "system", "general.json")
 LOG_FILE, HEARTBEAT, SOCKET = os.path.join(LOGDIR, "woist.log"), os.path.join(RAMDIR, "heartbeat"), os.path.join(RAMDIR, "woist.sock")
 STATE_FILE, ACCOUNT_FILE = os.path.join(DATADIR, "state.json"), os.path.join(DATADIR, "account.json")
 SESSION_DIR, TAG_DIR = os.path.join(DATADIR, "session"), os.path.join(DATADIR, "tags")
+PLACES_FILE = os.path.join(DATADIR, "places.json")
+JOURNAL_FILE = os.path.join(DATADIR, "journal.json")
 BACKUP_DIR, BEFORE_FILE = DATADIR + ".backup", os.path.join(DATADIR, "before_restore.json")
 VENV = os.path.join(DATADIR, "venv")
 VENV_PY = os.path.join(VENV, "bin", "python")
 
 FULL_S = 300                 # everything is sent again this often
+PULSE_S = 2                    # length of the impulse for arrived and left
 SETTLE_S = 20                # the devices need a moment to answer a request for their position
 REFRESH_PAUSE_S, SOUND_PAUSE_S = 60, 10
 MAX_BACKOFF = 6
 TRACK_S, TRACK_MIN, TRACK_KEEP_S = 120, (30, 60, 120, 240), 86400        # following a device: pause, choices, how long its way is kept
+OLD_S = 7 * 86400              # silent for so long: an old device, if there is a newer one
 WIFI_POLL_S = 1200            # an iPhone that left the network causes a query at most this often
 TRAIL_ACC_M = 500
 FIELDS = ("home", "zone", "distance", "battery", "charging", "battery_low", "wifi", "accuracy", "age", "online", "zone_name", "name", "lat", "lon")
 LABELS = {"home": "zu Hause", "zone": "Zone-Nr. (0 = unterwegs, -1 = unbekannt)", "distance": "Entfernung in km", "battery": "Akku in %", "charging": "lädt", "battery_low": "Akku-Warnung", "wifi": "im WLAN",
           "accuracy": "Genauigkeit in m", "age": "Alter der Position in min", "online": "erreichbar", "lat": "Breitengrad", "lon": "Längengrad"}
 DEFAULTS = {
-    "interval": 10, "locate": True, "family": False, "coords": False, "address": False, "tag_interval": 30, "trigger_key": "", "silent_h": 3,
+    "interval": 10, "locate": True, "family": False, "coords": False, "address": False, "places": True, "tag_interval": 30, "trigger_key": "", "silent_h": 3, "journal": 30,
     "saver": {"enabled": True, "home": 30, "night": 60, "from": "23:00", "to": "06:00"},
     "battery": {"enabled": True, "below": 20, "from": "20:00", "to": "23:00"},
     "mqtt": {"enabled": True, "prefix": "woist"},
@@ -242,6 +251,9 @@ def now_within(c):
 class Service:
     def __init__(self, cloud=None, tags=None):
         self.cfg = load_config()
+        for d in self.cfg["devices"]:
+            if isinstance(d.get("wifi"), dict):              # version 0.4.0 kept the IP address
+                d["wifi"] = [d["wifi"]["mac"]] if d["wifi"].get("mac") else []
         if not self.cfg["trigger_key"]:
             self.cfg["trigger_key"] = os.urandom(12).hex()
             write_json(CFG_FILE, self.cfg)
@@ -260,14 +272,19 @@ class Service:
         self.wake, self.tag_wake = threading.Event(), threading.Event()
         self.running, self.fails, self.tag_fails, self.asked, self.sounded = True, 0, 0, 0, {}
         self.mqtt, self.sent, self.full_ts, self.udp_error, self.counter = None, {}, 0, "", 0
-        self.wifi_wake, self.wifi_polled, self.wifi_other, self.wifi_error = threading.Event(), 0, set(), ""
+        self.wifi_wake, self.wifi_polled, self.wifi_error, self.swept, self.find_lock = threading.Event(), 0, "", 0, threading.Lock()
+        self.wifi_ip = st["wifi_ip"] if isinstance(st.get("wifi_ip"), dict) else {}         # where each hardware address was last
+        self.places = [p for p in read_json(PLACES_FILE, []) or [] if isinstance(p, dict)]
+        self.journal = [r for r in read_json(JOURNAL_FILE, []) or [] if isinstance(r, dict)]
+        self.at, self.pulses = st["at"] if isinstance(st.get("at"), dict) else {}, set()        # zone of each person, impulses that are on
+        self.projects, self.project_lock = {}, threading.Lock()
         self.pending = None                                   # account of a sign-in that still waits for its code
 
     # -------------------------------------------------------------- state
 
     def save_state(self):
         with self.lock:
-            write_json(STATE_FILE, {"auth": self.auth, "tag_auth": self.tag_auth, "devices": self.state, "presence": self.present})
+            write_json(STATE_FILE, {"auth": self.auth, "tag_auth": self.tag_auth, "devices": self.state, "presence": self.present, "at": self.at, "wifi_ip": self.wifi_ip})
 
     def set_auth(self, state, text="", tags=False, quiet=False):
         with self.lock:
@@ -294,6 +311,7 @@ class Service:
                     s["zone"] = geo.decide(s.get("zone", geo.UNKNOWN), loc, self.cfg["zones"])
                 if new:
                     self.keep_way(s, loc)
+                    self.keep_place(dev, s, loc)
 
     def keep_way(self, s, loc):
         """distances of the last hour, to notice somebody coming home, and the way of a device that is being followed"""
@@ -305,6 +323,31 @@ class Service:
             s["trail"] = [x for x in s.get("trail", []) if loc["ts"] - x[0] <= span][-60:] + [[loc["ts"], round(geo.distance(loc["lat"], loc["lon"], zones[0]["lat"], zones[0]["lon"]))]]
         if t and loc["ts"] <= t["until"]:
             t["points"].append([loc["ts"], loc["lat"], loc["lon"], loc["acc"]])
+
+    def keep_place(self, dev, s, loc):
+        """stays outside the zones, to suggest places that are visited again and again"""
+        if not self.cfg["places"] or not carried(dev) or loc["acc"] > places.ACC_M or not self.cfg["zones"]:
+            return
+        if self.in_wifi(s) or places.in_zone(loc, self.cfg["zones"]):
+            s.pop("stay", None)
+            return
+        s["stay"] = places.stay(s.get("stay"), loc)
+        t = time.localtime(loc["ts"])
+        if places.add(self.places, s["stay"], datetime.date(t.tm_year, t.tm_mon, t.tm_mday).toordinal()):
+            self.save_places()
+
+    def save_places(self):
+        self.places = places.tidy(self.places, datetime.date.today().toordinal())
+        write_json(PLACES_FILE, self.places)
+
+    def op_place_skip(self, q):
+        with self.lock:
+            p = next((x for x in self.places if x["id"] == q.get("id")), None)
+            if not p:
+                raise Bad("Ort nicht gefunden")
+            p["skip"] = True
+            self.save_places()
+        return {}
 
     def away_pause(self):
         """minutes between two queries while somebody is out"""
@@ -377,6 +420,51 @@ class Service:
             elif out and len(out) == len(self.cfg["presence"]):
                 out["anyone"] = 0
             return out
+
+    def moves(self, there):
+        """notices who came or went: an impulse for Loxone and an entry in the journal"""
+        zones = [(z["id"], z["name"]) for z in self.cfg["zones"]]
+        now = {d["key"]: self.values(d)["zone"] for d in self.cfg["devices"] if d["enabled"] and not (self.state.get(d["key"]) or {}).get("silent")}
+        was, new = dict(self.at), []
+        for r in self.cfg["presence"]:
+            k = r["key"]
+            if zones and k in there:
+                z = journal.place(dict(r, at=[now[d] for d in r["devices"] if d in now]), there[k], zones, was.get(k))
+                if z is not None:
+                    self.at[k] = z
+                    new += [(k, *m) for m in journal.moves(was.get(k), z, dict(zones))]
+        if self.at != was:
+            self.save_state()
+        if not new:
+            return
+        on = {"presence/%s/zone%d/%s" % (k, z, "arrived" if come else "left") for k, z, _, come in new}
+        self.pulses |= on
+        t = threading.Timer(PULSE_S, self.pulse_off, (on,))
+        t.daemon = True
+        t.start()
+        if self.cfg["journal"]:
+            self.journal += [{"ts": int(time.time()), "who": k, "zone": z, "name": name, "come": come} for k, z, name, come in new]
+            self.save_journal()
+
+    def pulse_off(self, on):
+        with self.lock:
+            self.pulses -= on
+        self.publish()
+
+    def save_journal(self):
+        self.journal = journal.tidy(self.journal, time.time(), self.cfg["journal"], {r["key"] for r in self.cfg["presence"]})
+        write_json(JOURNAL_FILE, self.journal)
+
+    def op_journal(self, q):
+        with self.lock:
+            rows = journal.tidy(self.journal, time.time(), self.cfg["journal"], {r["key"] for r in self.cfg["presence"]})
+            return {"days": self.cfg["journal"], "rows": rows[::-1]}
+
+    def op_journal_clear(self, q):
+        with self.lock:
+            self.journal = []
+            self.save_journal()
+        return {}
 
     def comings(self):
         """who is on the way home: {link: 1 or 0}"""
@@ -457,7 +545,10 @@ class Service:
             for d in self.cfg["devices"]:
                 if d["enabled"]:
                     out.update(("%s/%s" % (d["key"], k), v) for k, v in self.values(d).items())
-            out.update(("presence/" + k, v) for k, v in self.presences().items())
+            there = self.presences()
+            self.moves(there)
+            out.update(("presence/" + k, v) for k, v in there.items())
+            out.update((t, int(t in self.pulses)) for r in self.cfg["presence"] for z in self.cfg["zones"] for w in ("arrived", "left") for t in ["presence/%s/zone%d/%s" % (r["key"], z["id"], w)])
             out.update(("presence/%s/coming" % k, v) for k, v in self.comings().items())
             out["service/login"] = int(self.auth["state"] in ("login", "code") or self.tag_auth["state"] in ("login", "code"))
             out["service/error"] = int(bool(self.error or self.tag_error))
@@ -466,7 +557,7 @@ class Service:
             c, m = self.cfg["udp"], self.mqtt
         if m:
             for k, v in new.items():
-                m.publish(k, v)
+                m.publish(k, v, not re.search(r"/zone\d+/", k))        # an impulse must not come again from the broker
         nums = [("%s=%s" % (k.replace("/", " "), v)).encode() for k, v in new.items() if isinstance(v, (int, float))]
         if c["enabled"] and nums:
             err = udp.send(udp.target_host(LBHOME, c["ms"]), c["port"], nums)[1]
@@ -568,31 +659,28 @@ class Service:
     # -------------------------------------------------------------- WLAN
 
     def look_wifi(self):
-        """iPhones with a known address in the home network"""
+        """devices with a known hardware address in the home network. One that has two of them counts once: any of them will do"""
         with self.lock:
-            todo = [(d["key"], d["wifi"]["ip"]) for d in self.cfg["devices"] if d["enabled"] and d.get("wifi")]
+            todo = {d["key"]: list(d["wifi"]) for d in self.cfg["devices"] if d["enabled"] and d.get("wifi")}
+            missing = any(not self.in_wifi(self.state.get(k) or {}) for k in todo)
+            ips = {self.wifi_ip[m] for ms in todo.values() for m in ms if m in self.wifi_ip}
         if not todo:
             return
-        wifi.knock([ip for _, ip in todo])
-        time.sleep(wifi.ANSWER_S)
-        there, now, left = wifi.answered(), time.time(), False
+        if missing and time.time() - self.swept >= wifi.SWEEP_S:                # the router may have given it another IP address
+            self.swept = time.time()
+            ips |= set(wifi.network())
+        there, now, left = wifi.look(sorted(ips)), time.time(), False
         with self.lock:
             for d in self.cfg["devices"]:
-                if (d["key"], (d.get("wifi") or {}).get("ip")) not in todo or not d["enabled"]:
+                if not d["enabled"] or not d.get("wifi") or d["wifi"] != todo.get(d["key"]):
                     continue
-                s, mac = self.state.setdefault(d["key"], {"zone": geo.UNKNOWN}), there.get(d["wifi"]["ip"])
-                if mac and not d["wifi"].get("mac"):
-                    d["wifi"]["mac"] = mac
-                    self.save()
-                self.wifi_other.discard(d["key"])
-                if mac and mac != d["wifi"]["mac"]:          # the router gave the address to somebody else
-                    self.wifi_other.add(d["key"])
-                    mac = None
-                if mac:
+                s, hit = self.state.setdefault(d["key"], {"zone": geo.UNKNOWN}), [m for m in d["wifi"] if m in there]
+                self.wifi_ip.update((m, there[m]) for m in hit)
+                if hit:
                     came = not self.in_wifi(s)
-                    s["wifi_ts"], s["silent"] = int(now), False
-                    s.pop("trail", None)
-                    s["wifi_on"] = True
+                    s["wifi_ts"], s["silent"], s["wifi_on"] = int(now), False, True
+                    for k in ("trail", "stay"):
+                        s.pop(k, None)
                     if self.cfg["zones"]:
                         s["zone"] = self.cfg["zones"][0]["id"]
                     if came:
@@ -604,6 +692,22 @@ class Service:
             self.wifi_polled, self.asked = now, 1            # gone, or only asleep? The position tells
             self.wake.set()
         self.publish()
+
+    def op_wifi_find(self, q):
+        """phones in the home network, to choose from. "from" is the address of the device that shows the page"""
+        if not self.find_lock.acquire(blocking=False):
+            raise Bad("Die Suche läuft schon")
+        try:
+            there = wifi.look(wifi.network())
+            phones, viewer = wifi.phones(sorted(there.values())), text_in(q, "from", 45)
+        except (OSError, ValueError, subprocess.SubprocessError):
+            raise Bad("Das Heimnetz lässt sich nicht durchsuchen") from None
+        finally:
+            self.find_lock.release()
+        with self.lock:
+            used = {m: d["name"] for d in self.cfg["devices"] for m in d.get("wifi") or ()}
+            rows = [{"mac": m, "ip": ip, "phone": ip in phones, "viewer": ip == viewer, "used": used.get(m, "")} for m, ip in there.items() if ip in phones or ip == viewer or m in used or wifi.private(m)]
+        return {"rows": sorted(rows, key=lambda r: (not r["viewer"], not r["phone"], tuple(int(x) for x in r["ip"].split("."))))}
 
     def wifi_loop(self):
         while self.running:
@@ -637,6 +741,16 @@ class Service:
                 if key in self.state and self.cfg["address"]:
                     self.state[key]["addr"] = {"lat": loc["lat"], "lon": loc["lon"], "text": found}
                     self.save_state()
+            time.sleep(address.PAUSE_S)
+        with self.lock:
+            new = [p for p in places.suggested(self.places, self.cfg["zones"]) if "addr" not in p] if self.cfg["address"] else []
+        for p in new:
+            if not self.running or not self.cfg["address"]:
+                return
+            found = address.lookup(p["lat"], p["lon"], places.ACC_M, VERSION)
+            with self.lock:
+                p["addr"] = found
+                self.save_places()
             time.sleep(address.PAUSE_S)
 
     def address_loop(self):
@@ -759,20 +873,31 @@ class Service:
     def save(self):
         write_json(CFG_FILE, self.cfg)
 
+    def replaced(self):
+        """ids of old devices that are still in the Apple account: unreachable and without a position for a week, while the same person
+        uses another one of that kind. iPhone and Watch are carried one at a time, with everything else the name has to be the same too"""
+        now, home = time.time(), {d["ref"] for d in self.cfg["devices"] if d.get("wifi") and self.in_wifi(self.state.get(d["key"]) or {})}
+        kind = lambda f: "Watch" if "Watch" in f["model"] else (f["model"].split() or [""])[0]  # noqa: E731
+        fresh = lambda f: f["loc"] and now - f["loc"]["ts"] < OLD_S  # noqa: E731
+        used = [f for f in self.found if f["id"] in home or fresh(f)]
+        return {f["id"] for f in self.found if f["status"] != "online" and not fresh(f) and f["id"] not in home and kind(f)
+                and any(kind(x) == kind(f) and (x["owner"], x["person"]) == (f["owner"], f["person"]) and (kind(f) in ("iPhone", "Watch") or x["name"] == f["name"]) for x in used)}
+
     def op_get(self, q):
         with self.lock:
-            rows = []
+            rows, old = [], self.replaced()
             for d in self.cfg["devices"]:
                 s = self.state.get(d["key"]) or {}
                 loc, near = s.get("loc"), []
                 if loc and s.get("zone", geo.UNKNOWN) == geo.UNKNOWN:      # too coarse to say whether it is inside
                     near = sorted((m, z["name"]) for z in self.cfg["zones"] for m in [geo.distance(loc["lat"], loc["lon"], z["lat"], z["lon"])] if m - loc["acc"] <= z["radius"])
                 rows.append({"near": near[0][1] if near else "", "address": (self.address_of(s) or "") if self.cfg["address"] else "", "key": d["key"], "name": d["name"], "src": d["src"], "person": d.get("person", ""), "enabled": d["enabled"], "match": d.get("match"), "values": self.values(d), "loc": s.get("loc"),
-                             "silent": bool(s.get("silent")), "track": s.get("track"), "wifi": {"ip": d["wifi"]["ip"], "seen": s.get("wifi_ts", 0), "other": d["key"] in self.wifi_other} if d.get("wifi") else None,
+                             "silent": bool(s.get("silent")), "old": d["ref"] in old, "track": s.get("track"), "wifi": {"macs": d["wifi"], "seen": s.get("wifi_ts", 0)} if d.get("wifi") else None,
                              "sound": next((f["sound"] for f in self.found if f["id"] == d["ref"]), False)})
             known = {d["ref"] for d in self.cfg["devices"]}
             return {"now": int(time.time()), "version": VERSION, "config": {k: v for k, v in self.cfg.items() if k != "devices"}, "devices": rows,
-                    "present": self.presences(), "coming": self.comings(), "pause": self.pause() // 60, "all_home": self.all_home(), "wifi_error": self.wifi_error, "found": [{k: f[k] for k in ("id", "name", "model", "owner", "person", "status")} | {"located": bool(f["loc"])} for f in self.found if f["id"] not in known],
+                    "present": self.presences(), "coming": self.comings(), "pause": self.pause() // 60, "all_home": self.all_home(), "wifi_error": self.wifi_error,
+                    "places": [{"id": p["id"], "lat": p["lat"], "lon": p["lon"], "days": len(p["days"]), "ago": datetime.date.today().toordinal() - max(p["days"]), "address": p.get("addr", "") if self.cfg["address"] else ""} for p in places.suggested(self.places, self.cfg["zones"])] if self.cfg["places"] else [], "found": [{k: f[k] for k in ("id", "name", "model", "owner", "person", "status")} | {"located": bool(f["loc"]), "old": f["id"] in old} for f in self.found if f["id"] not in known],
                     "auth": dict(self.auth, user=self.account.get("user", ""), stored=bool(self.account.get("password"))), "error": self.error, "polled": self.polled,
                     "backups": backup.listed(BACKUP_DIR), "undo": bool(self.before()),
                     "tags": dict(self.tag_auth, installed=tagmod.installed(), error=self.tag_error, polled=self.tag_polled),
@@ -888,6 +1013,7 @@ class Service:
                     d["wifi"] = w
                 else:
                     self.forget(d["key"], ("wifi",))
+                self.swept = 0
                 for k in ("wifi_ts", "wifi_on"):
                     (self.state.get(d["key"]) or {}).pop(k, None)
                 self.wifi_wake.set()
@@ -905,27 +1031,17 @@ class Service:
 
     @staticmethod
     def check_wifi(text, dev, devices):
-        """-> {"ip"} or None. The hardware address is learnt at the first answer; storing the same address again keeps it"""
-        if not text:
-            return None
-        ip = wifi.address(text)
-        if not ip or model(dev) != "iPhone":
-            raise Bad("WLAN-Adresse: Adresse des iPhones im Heimnetz erwartet, zum Beispiel 192.168.1.50")
-        if any(x is not dev and x["key"] != dev["key"] and (x.get("wifi") or {}).get("ip") == ip for x in devices):
-            raise Bad("Diese WLAN-Adresse gehört schon einem anderen Gerät")
-        old = dev.get("wifi") or {}
-        return dict(old) if old.get("ip") == ip else {"ip": ip}
-
-    def op_wifi_learn(self, q):
-        """the iPhone has a new hardware address: learn it again"""
-        with self.lock:
-            d = next((x for x in self.cfg["devices"] if x["key"] == q.get("key") and x.get("wifi")), None)
-            if not d:
-                raise Bad("Gerät nicht gefunden")
-            d["wifi"].pop("mac", None)
-            self.save()
-        self.wifi_wake.set()
-        return {}
+        """-> list of hardware addresses"""
+        try:
+            out = wifi.macs(text)
+        except ValueError:
+            raise Bad("WLAN: MAC-Adresse erwartet, zum Beispiel 02:11:22:33:44:55. Mehrere trennst du mit Beistrich, höchstens %d" % wifi.MOST) from None
+        if out and not carried(dev):
+            raise Bad("Das WLAN zählt nur bei iPhone und Watch")
+        for x in devices:
+            if x["key"] != dev["key"] and set(x.get("wifi") or ()) & set(out):
+                raise Bad("Diese MAC-Adresse gehört schon zu %s" % x["name"])
+        return out
 
     def op_delete_device(self, q):
         with self.lock:
@@ -998,9 +1114,10 @@ class Service:
     def check_settings(self, q, new):
         """puts the checked general settings of q into new"""
         new["interval"], new["tag_interval"] = int(num_in(q, "interval", 2, 240, "Abstand der Abfragen")), int(num_in(q, "tag_interval", 15, 720, "Abstand der Tag-Abfragen"))
-        for k in ("locate", "family", "coords", "address"):
+        for k in ("locate", "family", "coords", "address", "places"):
             new[k] = q.get(k) is True
         new["silent_h"] = int(num_in(dict({"silent_h": new["silent_h"]}, **q), "silent_h", 0, 48, "Verstummte Geräte"))
+        new["journal"] = int(num_in(dict({"journal": new["journal"]}, **q), "journal", 0, 365, "Protokoll"))
         for k, nums in (("saver", (("home", 2, 240, "Abstand, wenn alle zu Hause sind"), ("night", 2, 240, "Abstand nachts"))), ("battery", (("below", 5, 80, "Akku-Warnung"),))):
             if isinstance(q.get(k), dict):
                 c = dict(DEFAULTS[k], **q[k])
@@ -1018,8 +1135,43 @@ class Service:
 
     def port_used(self, new):
         """text when another plugin already uses the UDP port"""
-        hit = new["udp"]["enabled"] and new["udp"] != self.cfg["udp"] and udp.conflicts(udp.known_ports(LBHOME, FOLDER), new["udp"]["port"])
-        return "UDP-Port %d benutzt schon: %s. Frei ist %d" % (new["udp"]["port"], hit[0]["source"], udp.suggest(udp.known_ports(LBHOME, FOLDER), 7073)) if hit else ""
+        if not new["udp"]["enabled"] or new["udp"] == self.cfg["udp"]:
+            return ""
+        known = self.known_ports()
+        hit = udp.conflicts(known, new["udp"]["port"], udp.resolve(udp.target_host(LBHOME, new["udp"]["ms"])))
+        return "UDP-Port %d benutzt schon: %s. Frei ist %d" % (new["udp"]["port"], hit[0]["source"], udp.suggest(known, 7073)) if hit else ""
+
+    def known_ports(self):
+        return udp.with_projects(udp.known_ports(LBHOME, FOLDER), {e["ip"]: e for e in list(self.projects.values()) if e.get("datei")})
+
+    def read_projects(self, refresh):
+        """UDP inputs of the Loxone projects. At most once a minute; after a refusal only on request or a day later"""
+        with self.project_lock:
+            for nr, m in projekt.miniservers(read_json(GENERAL_JSON, {})).items():
+                e, now = self.projects.get(nr) or {}, time.time()
+                if e.get("base") != m["base"]:
+                    e = {"base": m["base"], "ip": udp.resolve(urlsplit(m["base"]).hostname or "")}
+                if refresh or now - e.get("ts", 0) >= (86400 if e.get("denied") else 60):
+                    try:
+                        e = dict(projekt.read(m, e), base=e["base"], ip=e["ip"], error="", denied=False)
+                    except projekt.Denied:
+                        e = dict(e, denied=True, error="Der Miniserver-Benutzer des LoxBerry darf das Projekt nicht lesen (braucht Vollzugriff)")
+                    except projekt.LoxoneError as x:
+                        e = dict(e, error=str(x))
+                    e["ts"] = now
+                self.projects[nr] = dict(e, name=m["name"])
+
+    def op_udp_check(self, q):
+        """ports in use on this LoxBerry and in the Miniserver, and a free one"""
+        self.read_projects(q.get("refresh") is True)
+        port, known = int(num_in(q, "port", 1, 65535, "UDP-Port")), self.known_ports()
+        ip = udp.resolve(udp.target_host(LBHOME, text_in(q, "ms", 60) or "1"))
+        return {"port": port, "conflicts": udp.conflicts(known, port, ip), "input": any(udp.own_input(k) and k["port"] == port for k in known), "suggest": udp.suggest(known, 7073), "reachable": bool(ip),
+                "projects": [{"name": e["name"], "file": e.get("datei") or "", "count": len(e.get("ein") or []), "error": e.get("error") or ""} for e in self.projects.values()], "known": sorted(known, key=lambda k: (k["port"], k["source"]))}
+
+    def op_save_transfer(self, q):
+        """MQTT and UDP alone, everything else stays"""
+        return self.op_save_settings(dict(self.cfg, mqtt=q.get("mqtt"), udp=q.get("udp")))
 
     def apply(self, new):
         """makes checked settings valid. Values that are no longer sent disappear from the broker"""
@@ -1039,14 +1191,26 @@ class Service:
             self.forget("presence", gone + [k + "/coming" for k in gone if k != "anyone"])
             rule = lambda c: {r["key"]: (r["mode"], r["count"], r["devices"]) for r in c["presence"]}  # noqa: E731
             self.present = {k: v for k, v in self.present.items() if rule(old).get(k) == rule(new).get(k)}      # another rule starts afresh
+            where = lambda c: [(z["id"], z["lat"], z["lon"], z["radius"]) for z in c["zones"]]  # noqa: E731
+            self.at = {k: v for k, v in self.at.items() if rule(old).get(k) == rule(new).get(k) and where(old) == where(new)}        # neither is that an arrival
             self.cfg = new
             self.save()
+            if self.journal or os.path.exists(JOURNAL_FILE):
+                self.save_journal()
             for s in self.state.values():
                 if new["zones"] != old["zones"]:
                     s["zone"] = new["zones"][0]["id"] if new["zones"] and self.in_wifi(s) else geo.decide(geo.UNKNOWN, s["loc"], new["zones"]) if s.get("loc") else geo.UNKNOWN
                     s.pop("trail", None)                     # distances from another place
                 if not new["address"]:                       # switched off: the looked up addresses go too
                     s.pop("addr", None)
+                if not new["places"]:
+                    s.pop("stay", None)
+            if not new["places"] and (self.places or os.path.exists(PLACES_FILE)):
+                self.places = []
+                self.save_places()
+            if not new["address"]:
+                for p in self.places:
+                    p.pop("addr", None)
             self.save_state()
         if mqtt_changed:
             self.start_mqtt()
@@ -1077,7 +1241,7 @@ class Service:
     def op_save_settings(self, q):
         with self.lock:
             new = json.loads(json.dumps(self.cfg))
-            self.check_settings(q, new)
+            self.check_settings(dict({"mqtt": new["mqtt"], "udp": new["udp"]}, **q), new)
             if self.port_used(new):
                 raise Bad(self.port_used(new))
             family_changed = self.apply(new)
@@ -1145,9 +1309,10 @@ class Service:
                 if "person" in d:
                     row["person"] = text_in(d, "person", 40)
                 w = d.get("wifi")
-                if isinstance(w, dict) and src == "icloud":
-                    w = dict(self.check_wifi(text_in(w, "ip"), row, new["devices"]) or {}, **({"mac": w["mac"]} if isinstance(w.get("mac"), str) and re.fullmatch(r"[0-9a-f:]{17}", w["mac"]) else {}))
-                    if "ip" in w:
+                w = [w.get("mac")] if isinstance(w, dict) else w
+                if isinstance(w, list) and src == "icloud":
+                    w = self.check_wifi(" ".join(x for x in w if isinstance(x, str)), row, new["devices"])
+                    if w:
                         row["wifi"] = w
                 new["devices"].append(row)
             new["presence"] = self.check_presence(cfg.get("presence", []), new["devices"])
@@ -1354,7 +1519,7 @@ def template(cfg, kind, base=""):
     rows = [("%s %s" % (d["name"], t), d["key"], k) for d in devices for k, t in LABELS.items() if (cfg["coords"] or k not in ("lat", "lon")) and not (d["src"] == "tag" and k in ("charging", "online"))
             and (k != "wifi" or d.get("wifi")) and (k != "battery_low" or cfg["battery"]["enabled"] and carried(d))]
     if cfg["presence"]:
-        rows = [("%s anwesend" % r["name"], "presence", r["key"]) for r in cfg["presence"]] + [("Jemand zu Hause", "presence", "anyone")] + [("%s kommt heim" % r["name"], "presence", r["key"] + ("/" if mqtt else " ") + "coming") for r in cfg["presence"]] + rows
+        rows = [("%s anwesend" % r["name"], "presence", r["key"]) for r in cfg["presence"]] + [("Jemand zu Hause", "presence", "anyone")] + [("%s kommt heim" % r["name"], "presence", r["key"] + ("/" if mqtt else " ") + "coming") for r in cfg["presence"]] + [("%s: %s %s" % (r["name"], z["name"], t), "presence", ("/" if mqtt else " ").join((r["key"], "zone%d" % z["id"], w))) for r in cfg["presence"] for z in cfg["zones"] for w, t in (("arrived", "angekommen"), ("left", "verlassen"))] + rows
     for title, a, b in rows + [("Wo ist? Anmeldung nötig", "service", "login"), ("Wo ist? Fehler", "service", "error")]:
         check = "MQTT:\\i%s/%s/%s=\\i\\v" % (cfg["mqtt"]["prefix"], a, b) if mqtt else "%s %s=\\v" % (a, b)
         x.append('\t<VirtualInUdpCmd Title=%s Comment="" Address="" Check=%s Signed="true" Analog="true" SourceValLow="0" DestValLow="0" SourceValHigh="100" DestValHigh="100" DefVal="0" MinVal="-2147483648" MaxVal="2147483647"/>' % (q(title), q(check)))
