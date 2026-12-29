@@ -60,6 +60,9 @@ function bindLogin() {
 
 // ------------------------------------------------------------------ overview
 const placeOf = d => { const v = d.values; return v.home ? "Zu Hause" : v.zone > 0 ? esc(v.zone_name) : v.zone === 0 ? "Unterwegs" : !d.loc ? "Keine Position" : d.near ? "Nahe " + esc(d.near) : D.config.zones.length ? "Position ungenau" : "Keine Zone"; };
+// every zone has its colour, the same everywhere: persons, devices and map. All are dark enough for white text
+const COLORS = ["#8a3fb5", "#b4530a", "#1f5fbf", "#b0256e", "#4a6b12", "#7d5a00", "#a3312f", "#4b4fc4", "#6b4632", "#2c6e49", "#5b6472"], AWAY = "#0b1433";
+const colorOf = id => { const i = D.config.zones.findIndex(z => z.id === id); return i < 0 ? "" : i ? COLORS[(i - 1) % COLORS.length] : "#0e7c82"; };
 const OLD = "Altes Gerät, wird nicht mehr benützt";
 const isOld = d => d.old;
 const addressOf = d => d.address && !(d.values.zone > 0) ? (d.values.accuracy > 100 ? "etwa " : "") + esc(d.address) : "";
@@ -87,8 +90,10 @@ function lead() {
   if (!home && !away.length) return "Noch keine Positionen";
   return !away.length ? "Alles zu Hause" : away.length === 1 ? `${esc(away[0].name)} ist ${away[0].values.zone > 0 ? "in der Zone " + esc(away[0].values.zone_name) : "unterwegs"}` : `${home} zu Hause, ${away.length} nicht`;
 }
-// who is at home, as buttons
-const here = () => D.config.presence.length && D.devices.some(d => d.enabled) ? `<div class="wo-here">${D.config.presence.map(r => `<a href="index.php?tab=presence" class="${D.present[r.key] ? "yes" : ""}"><b>${esc(r.name)}</b> ${presentText(r)}</a>`).join("")}</div>` : "";
+// zone of a person; undefined when away or not known
+const zoneOf = r => D.present[r.key] ? D.config.zones[0].id : D.at[r.key] > 0 && D.at[r.key] !== D.config.zones[0].id ? D.at[r.key] : undefined;
+// where everybody is, as buttons
+const here = () => D.config.presence.length && D.devices.some(d => d.enabled) ? `<div class="wo-here">${D.config.presence.map(r => `<a href="index.php?tab=presence"${colorOf(zoneOf(r)) ? ` class="in" style="--c:${colorOf(zoneOf(r))}"` : ""}><b>${esc(r.name)}</b> ${esc(presentText(r))}</a>`).join("")}</div>` : "";
 // errors, sign-in and what is still missing: on the start page and with the devices
 function notices() {
   let s = "";
@@ -133,12 +138,30 @@ function pins() {
     const d = g.list[0], people = byPerson(g.list);
     const names = people.flatMap(([p, l]) => p ? [esc(p) + (l.length > 1 ? ` (${l.length})` : g.list.length === 1 ? ": " + esc(d.name) : "")] : l.map(x => esc(x.name)));
     const text = names.slice(0, 3).join(", ") + (names.length > 3 ? ` +${names.length - 3}` : "");
-    const icon = L.divIcon({ className: "wo-pin", iconSize: [0, 0], html: `<span><i class="${g.list.every(x => x.values.home) ? "home" : ""}"></i>${text}</span>` });
+    const icon = L.divIcon({ className: "wo-pin", iconSize: [0, 0], html: `<span style="--c:${g.list.every(x => x.values.zone === d.values.zone) && colorOf(d.values.zone) || AWAY}">${text}</span>` });
     const rows = people.map(([p, l]) => (p ? `<div class="wo-pop">${esc(p)}</div>` : "") + l.map(x => `<b>${esc(x.name)}</b><br>${[placeOf(x), addressOf(x)].filter(Boolean).join(", ")}<br>${ago(x.values.age)}, auf ${num(x.values.accuracy)}\u00a0m genau`).join("<br>")).join("<br>");
     L.marker([d.loc.lat, d.loc.lon], { icon, title: g.list.map(x => x.name).join(", ") }).bindPopup(rows, { offset: [0, -30], maxHeight: 260 }).addTo(M.pins);
   });
+  untangle();
 }
-const circleOf = (z, home, more) => L.circle([z.lat, z.lon], Object.assign({ radius: z.radius, color: home ? "#0e7c82" : "#4a5480", weight: 2, fillOpacity: .1 }, more));
+// labels must not cover each other: persons are moved up, names of zones wait until there is room
+function untangle() {
+  const kept = [], hits = r => kept.some(k => r.left < k.right && r.right > k.left && r.top < k.bottom && r.bottom > k.top);
+  M.el.querySelectorAll(".wo-pin span").forEach(s => {
+    let up = 0;
+    s.style.setProperty("--up", "0px");
+    while (up < 200 && hits(s.getBoundingClientRect())) s.style.setProperty("--up", (up += 8) + "px");
+    kept.push(s.getBoundingClientRect());
+  });
+  M.areas.eachLayer(a => {
+    const t = a.getTooltip() && a.getTooltip().getElement();
+    if (!t) return;
+    const r = t.getBoundingClientRect(), no = hits(r);
+    t.style.visibility = no ? "hidden" : "";
+    if (!no) kept.push(r);
+  });
+}
+const circleOf = (z, home, more) => L.circle([z.lat, z.lon], Object.assign({ radius: z.radius, color: home ? "#0e7c82" : colorOf(z.id) || "#4a5480", weight: 2, fillOpacity: .1 }, more));
 function drawAreas() {
   M.areas.clearLayers();
   D.config.zones.forEach((z, i) => {
@@ -147,6 +170,7 @@ function drawAreas() {
       .on("click", e => { if (!E) { L.DomEvent.stopPropagation(e); editZone(z.id); } }).addTo(M.areas);
   });
   located().forEach(d => L.circle([d.loc.lat, d.loc.lon], { radius: d.loc.acc, color: "#0b1433", weight: 1, dashArray: "4 4", fillOpacity: .05, interactive: false }).addTo(M.areas));
+  untangle();
 }
 // the way of the devices that are or were followed
 function ways() {
@@ -281,7 +305,7 @@ function map() {
   const act = D.devices.filter(d => d.enabled), more = D.found.length;
   const row = d => `<div class="ds-row"><div class="ds-row-main"><div class="ds-row-name">${esc(d.name)}</div><div class="ds-label">${d.loc ? `${[placeOf(d), addressOf(d)].filter(Boolean).join(" · ")} · ${ago(d.values.age)}${d.values.distance !== undefined && !d.values.home ? ` · ${km(d.values.distance)} entfernt` : ""}${isOld(d) ? " · " + OLD : ""}` : isOld(d) ? OLD : "Noch keine Position"}${d.track ? `<br>${trackText(d) || "Weg von " + clock(d.track.from) + " bis " + clock(d.track.until)} · ${plural(d.track.points.length, "Punkt", "Punkte")}` : ""}</div></div>
     <div class="wo-btns">${d.loc ? `<button class="ds-btn off" data-show="${esc(d.key)}">Zeigen</button>` : ""}${tracking(d) ? `<button class="ds-btn" data-untrack="${esc(d.key)}">Tracking beenden</button>` : (d.track ? `<button class="ds-btn off" data-wipe="${esc(d.key)}">Weg löschen</button>` : "") + (d.src === "icloud" && D.auth.state === "ok" && !isOld(d) ? `<button class="ds-btn off" data-track="${esc(d.key)}">Verfolgen</button>` : "")}</div></div>`;
-  const zoneRows = D.config.zones.map((z, i) => `<div class="ds-row"><div class="ds-row-main"><div class="ds-row-name">${esc(z.name)}</div><div class="ds-label">${i ? "" : "Zuhause · "}Nr. ${z.id} · Radius ${num(z.radius)}\u00a0m</div></div><button class="ds-btn off" data-zone="${z.id}">Ändern</button></div>`).join("");
+  const zoneRows = D.config.zones.map((z, i) => `<div class="ds-row"><div class="ds-row-main"><div class="ds-row-name"><i class="wo-dot" style="background:${colorOf(z.id)}"></i>${esc(z.name)}</div><div class="ds-label">${i ? "" : "Zuhause · "}Nr. ${z.id} · Radius ${num(z.radius)}\u00a0m</div></div><button class="ds-btn off" data-zone="${z.id}">Ändern</button></div>`).join("");
   const visit = p => `an ${p.days} Tagen besucht, zuletzt ${p.ago < 1 ? "heute" : p.ago === 1 ? "gestern" : `vor ${p.ago} Tagen`}`;
   const placeRows = D.places.map(p => `<div class="ds-row"><div class="ds-row-main"><div class="ds-row-name">${esc(p.address) || "Wiederkehrender Ort"}</div><div class="ds-label">${visit(p)}</div></div><div class="wo-btns"><button class="ds-btn off" data-pshow="${p.id}">Zeigen</button><button class="ds-btn" data-pzone="${p.id}">Als Zone anlegen</button><button class="ds-btn off" data-pskip="${p.id}">Nicht vorschlagen</button></div></div>`).join("");
   $("m-list").innerHTML = (placeRows ? card("Vorgeschlagene Zonen", placeRows) : "") + card("Zonen", (zoneRows || `<p class="ds-label">Noch keine Zone. Die erste ist dein Zuhause.</p>`) + (D.config.places && D.config.zones.length && !placeRows ? `<p class="ds-hint">Orte, an denen iPhone oder Watch an drei Tagen länger waren, schlägt das Plugin hier als Zone vor.</p>` : "")) + byPerson(act).map(([p, list]) => card("", `<div class="wo-head"><h2 class="ds-title">${personName(p)}</h2>${list.filter(d => d.loc).length > 1 ? `<button class="ds-btn off" data-person="${esc(p)}">Alle zeigen</button>` : ""}</div>` + list.map(row).join(""))).join("")
@@ -299,7 +323,7 @@ function map() {
 }
 
 // ------------------------------------------------------------------ presence
-const presentText = r => !(r.key in D.present) ? "offen" : D.present[r.key] ? "zu Hause" : D.coming[r.key] ? "kommt gerade heim" : "nicht zu Hause";
+const presentText = r => !(r.key in D.present) ? "offen" : D.present[r.key] ? "zu Hause" : (D.config.zones.find(z => z.id === zoneOf(r)) || {}).name || (D.coming[r.key] ? "kommt gerade heim" : "unterwegs");
 const MUTE = "Meldet sich nicht, zählt gerade nicht mit";
 const newRule = (name, devices) => ({ key: "", name, mode: "any", count: 2, devices });
 let R = null;
@@ -320,7 +344,7 @@ function presence() {
     ${!D.config.zones.length ? `<div class="wo-warn">Dein Zuhause fehlt noch. <a href="index.php?tab=map&amp;zone=new">Zuhause festlegen</a></div>` : ""}${act.length ? "" : `<div class="wo-warn">Noch kein Gerät ausgewählt. <a href="index.php?tab=devices">Geräte auswählen</a></div>`}
     <div class="wo-btns">${missing.length ? `<button class="ds-btn ${R.length ? "off" : ""}" id="r-people">${missing.length === 1 ? esc(missing[0][0]) + " anlegen" : missing.length + " Personen anlegen"}</button>` : ""}${act.length ? `<button class="ds-btn off" id="r-add">Verknüpfung hinzufügen</button>` : ""}</div>
     ${missing.length ? `<p class="ds-hint">Vorschlag mit iPhones und Watches, die sich in den letzten 24 Stunden gemeldet haben: ${missing.map(([p]) => esc(p)).join(", ")}. Gespeichert wird erst mit „Speichern“.</p>` : ""}`)
-    + R.map((r, i) => card("", `<div class="wo-head"><h2 class="ds-title">${esc(r.name) || "Neue Verknüpfung"}</h2><span class="ds-label">${r.key ? `Gerade: ${presentText(r)} · <code>presence/${esc(r.key)}</code>` : "noch nicht gespeichert"}</span></div>
+    + R.map((r, i) => card("", `<div class="wo-head"><h2 class="ds-title">${esc(r.name) || "Neue Verknüpfung"}</h2><span class="ds-label">${r.key ? `Gerade: ${esc(presentText(r))} · <code>presence/${esc(r.key)}</code>` : "noch nicht gespeichert"}</span></div>
       <div class="wo-grid">${field("Name", input("r-name-" + i, r.name, 'maxlength="30" placeholder="z. B. Anna"'))}${field("Zu Hause, wenn", `<select class="ds-input" id="r-mode-${i}" data-mode="${i}">${[["any", "eines der Geräte zu Hause ist (oder)"], ["all", "alle Geräte zu Hause sind (und)"], ["count", "mindestens … Geräte zu Hause sind"]].map(([k, t]) => `<option value="${k}" ${k === r.mode ? "selected" : ""}>${t}</option>`).join("")}</select>`)}${r.mode === "count" ? field("Mindestens", input("r-count-" + i, r.count, 'type="number" min="1" max="40"')) : ""}</div>
       ${boxes(r, i)}<div class="wo-btns">${r.key ? `<button class="ds-btn off" data-ring="${esc(r.key)}">Handy klingeln lassen</button>` : ""}<button class="ds-btn off" data-rdel="${i}">Entfernen</button></div>`)).join("")
     + (R.length || D.config.presence.length ? `<div class="wo-btns" style="margin-top:20px"><button class="ds-btn" id="r-save">Speichern</button></div>` : "")
@@ -357,7 +381,7 @@ function devices() {
     const info = [v.distance !== undefined && !v.home ? `${km(v.distance)} entfernt` : "", l ? ago(v.age) : "", l ? `auf ${num(v.accuracy)}\u00a0m genau` : ""].filter(Boolean).join(" · ");
     const akku = v.battery === undefined ? "" : `Akku ${d.src === "tag" ? "etwa " : ""}${v.battery}\u00a0%${v.charging ? ", lädt" : ""}${v.battery_low ? " · <b>bitte laden</b>" : ""}`;
     const seen = !w ? "" : v.wifi ? "Im WLAN" : D.wifi_error ? esc(D.wifi_error) : w.seen ? "WLAN: zuletzt gesehen " + ago(Math.max(0, Math.floor((D.now - w.seen) / 60))) : "WLAN: noch nicht gesehen";
-    return `<section class="ds-card"><h2 class="ds-title">${esc(d.name)}</h2><div class="wo-place">${d.enabled ? placeOf(d) : "Ausgeschaltet"}</div>${l ? `<a href="index.php?tab=map&amp;device=${k}">${addressOf(d) || "Auf der Karte zeigen"}</a>` : ""}
+    return `<section class="ds-card"><h2 class="ds-title">${esc(d.name)}</h2><div class="wo-place"${d.enabled && colorOf(v.zone) ? ` style="color:${colorOf(v.zone)}"` : ""}>${d.enabled ? placeOf(d) : "Ausgeschaltet"}</div>${l ? `<a href="index.php?tab=map&amp;device=${k}">${addressOf(d) || "Auf der Karte zeigen"}</a>` : ""}
       <div class="ds-label">${[isOld(d) ? OLD : "", d.enabled && d.silent && !isOld(d) ? "Meldet sich nicht" : "", seen, trackText(d), info, akku].filter(Boolean).join("<br>")}</div>
       ${d.sound && d.enabled ? `<div class="wo-btns"><button class="ds-btn off" data-sound="${k}">Ton abspielen</button></div>` : ""}
       <details><summary>Bearbeiten</summary><div class="wo-edit">${field("Name", input("n-" + d.key, d.name, 'maxlength="40"'))}${field("Person", input("p-" + d.key, d.person, 'maxlength="40" list="wo-people" placeholder="Ohne Person"'))}

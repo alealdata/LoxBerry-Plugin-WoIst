@@ -36,7 +36,7 @@ import udp  # noqa: E402
 import wifi  # noqa: E402
 from cloud import Cloud, NeedCode, NeedLogin, Temporary  # noqa: E402
 
-VERSION = "0.5.0"
+VERSION = "0.5.1"
 FOLDER = os.path.basename(BINDIR)
 LBHOME = os.environ.get("LBHOMEDIR") or os.path.abspath(os.path.join(BINDIR, "..", "..", ".."))
 CFG_FILE = os.path.join(LBHOME, "config", "plugins", FOLDER, "woist.json")
@@ -896,7 +896,7 @@ class Service:
                              "sound": next((f["sound"] for f in self.found if f["id"] == d["ref"]), False)})
             known = {d["ref"] for d in self.cfg["devices"]}
             return {"now": int(time.time()), "version": VERSION, "config": {k: v for k, v in self.cfg.items() if k != "devices"}, "devices": rows,
-                    "present": self.presences(), "coming": self.comings(), "pause": self.pause() // 60, "all_home": self.all_home(), "wifi_error": self.wifi_error,
+                    "present": self.presences(), "at": self.at, "coming": self.comings(), "pause": self.pause() // 60, "all_home": self.all_home(), "wifi_error": self.wifi_error,
                     "places": [{"id": p["id"], "lat": p["lat"], "lon": p["lon"], "days": len(p["days"]), "ago": datetime.date.today().toordinal() - max(p["days"]), "address": p.get("addr", "") if self.cfg["address"] else ""} for p in places.suggested(self.places, self.cfg["zones"])] if self.cfg["places"] else [], "found": [{k: f[k] for k in ("id", "name", "model", "owner", "person", "status")} | {"located": bool(f["loc"]), "old": f["id"] in old} for f in self.found if f["id"] not in known],
                     "auth": dict(self.auth, user=self.account.get("user", ""), stored=bool(self.account.get("password"))), "error": self.error, "polled": self.polled,
                     "backups": backup.listed(BACKUP_DIR), "undo": bool(self.before()),

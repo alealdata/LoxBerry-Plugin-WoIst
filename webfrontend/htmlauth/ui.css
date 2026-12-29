@@ -48,10 +48,10 @@
 .wo-map{height:min(65vh,640px);min-height:320px;margin-top:var(--space-4);border-radius:var(--radius-lg);z-index:0;background:var(--surface-2)}
 #wo-app .leaflet-container{font:400 14px/1.4 var(--font-sans)}
 #wo-app .leaflet-bar a{color:var(--ink);text-decoration:none}
-.wo-pin span{position:absolute;bottom:9px;left:0;transform:translateX(-50%);display:flex;align-items:center;gap:7px;width:max-content;max-width:240px;padding:6px 11px;border-radius:var(--radius-sm);background:var(--ink);color:#fff;font:700 14px/1.25 var(--font-sans);box-shadow:0 2px 8px rgba(11,20,51,.35)}
-.wo-pin span::after{content:"";position:absolute;left:50%;bottom:-8px;margin-left:-8px;border:8px solid transparent;border-top-color:var(--ink);border-bottom:0}
-.wo-pin i{width:10px;height:10px;border-radius:5px;flex:none;background:var(--pv)}
-.wo-pin i.home{background:#4fc1c6}
+.wo-pin span{position:absolute;bottom:calc(9px + var(--up,0px));left:0;transform:translateX(-50%);display:flex;align-items:center;gap:7px;width:max-content;max-width:240px;padding:6px 11px;border-radius:var(--radius-sm);background:var(--c);color:#fff;font:700 14px/1.25 var(--font-sans);box-shadow:0 2px 8px rgba(11,20,51,.35)}
+.wo-pin span::after{content:"";position:absolute;left:50%;bottom:-8px;margin-left:-8px;border:8px solid transparent;border-top-color:var(--c);border-bottom:0}
+.wo-pin span::before{content:"";position:absolute;left:50%;top:100%;width:2px;height:calc(9px + var(--up,0px));margin-left:-1px;background:var(--c)}
+.wo-dot{display:inline-block;width:12px;height:12px;border-radius:6px;margin-right:8px}
 .wo-zone{border:0;box-shadow:none;background:rgba(255,255,255,.85);color:var(--ink);font-weight:700}
 .wo-zone::before{display:none}
 /* persons */
@@ -76,5 +76,5 @@
 /* presence */
 .wo-here{display:flex;flex-wrap:wrap;gap:8px;margin-top:14px}
 #wo-app .wo-here a{padding:10px 14px;border-radius:var(--radius-sm);background:var(--line);color:var(--ink);text-decoration:none}
-#wo-app .wo-here a.yes{background:var(--export);color:#fff}
+#wo-app .wo-here a.in{background:var(--c);color:#fff}
 #wo-app h4.wo-person{margin:12px 0 0;font-size:15px}

@@ -205,6 +205,7 @@ class New(test_woist.Base):
         self.s.update(self.a, {"lat": fake.HOME[0], "lon": fake.HOME[1], "acc": 9000, "ts": int(time.time()) + 1})        # coarse: no change
         self.s.publish()
         self.assertEqual(on(), ["zone%d/arrived" % work])
+        self.assertEqual(self.ask("get")["at"], {"anna": work}, "the page shows where")
         s = woist.Service(fake.FakeCloud(), fake.FakeTags())
         s.publish()
         self.assertEqual((s.at["anna"], len(s.journal)), (work, 2), "a restart is no arrival")
