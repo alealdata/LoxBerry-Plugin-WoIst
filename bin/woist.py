@@ -36,7 +36,7 @@ import udp  # noqa: E402
 import wifi  # noqa: E402
 from cloud import Cloud, NeedCode, NeedLogin, Temporary  # noqa: E402
 
-VERSION = "0.6.0"
+VERSION = "0.6.1"
 FOLDER = os.path.basename(BINDIR)
 LBHOME = os.environ.get("LBHOMEDIR") or os.path.abspath(os.path.join(BINDIR, "..", "..", ".."))
 CFG_FILE = os.path.join(LBHOME, "config", "plugins", FOLDER, "woist.json")
@@ -324,12 +324,21 @@ class Service:
         """distances of the last hour, to notice somebody coming home, and the way of a device that is being followed"""
         zones, t = self.cfg["zones"], s.get("track")
         if not zones or s["zone"] == zones[0]["id"] or self.in_wifi(s):
-            s.pop("trail", None)
+            self.arrive(s, loc["ts"])
         elif loc["acc"] <= TRAIL_ACC_M:
             span = max(2700, 150 * self.away_pause())
             s["trail"] = [x for x in s.get("trail", []) if loc["ts"] - x[0] <= span][-60:] + [[loc["ts"], round(geo.distance(loc["lat"], loc["lon"], zones[0]["lat"], zones[0]["lon"]))]]
         if t and loc["ts"] <= t["until"]:
             t["points"].append([loc["ts"], loc["lat"], loc["lon"], loc["acc"]])
+
+    @staticmethod
+    def arrive(s, ts):
+        """at home: the way there is forgotten, only how long it took from which distance stays"""
+        trail = s.pop("trail", None)
+        if trail:
+            trips = presence.learn(trail, ts, s.get("trips", []))
+            if trips:
+                s["trips"] = trips
 
     def keep_place(self, dev, s, loc):
         """stays outside the zones, to suggest places that are visited again and again"""
@@ -490,8 +499,13 @@ class Service:
         """minutes until the arrival at home: {link: 0 at home, NOT_COMING not on the way}, "anyone": the next one"""
         with self.lock:
             now, there, fresh, on = time.time(), self.presences(), max(1200, 90 * self.away_pause()), {d["key"] for d in self.cfg["devices"] if d["enabled"]}
-            way = lambda s: presence.NOT_COMING if s.get("silent") else presence.eta(s.get("trail", []), now, fresh)  # noqa: E731
-            out = {r["key"]: 0 if there[r["key"]] else min([presence.NOT_COMING] + [way(self.state.get(k) or {}) for k in r["devices"] if k in on]) for r in self.cfg["presence"] if r["key"] in there}
+            out = {}
+            for r in self.cfg["presence"]:
+                if r["key"] in there:
+                    ways = [s for s in (self.state.get(k) or {} for k in r["devices"] if k in on) if s.get("trail") and not s.get("silent")]
+                    # the device with the latest position knows best, a watch often lags behind
+                    ways = sorted((-s["trail"][-1][0], m) for s in ways for m in [presence.eta(s["trail"], now, fresh, s.get("trips", []))] if m < presence.NOT_COMING)
+                    out[r["key"]] = 0 if there[r["key"]] else ways[0][1] if ways else presence.NOT_COMING
             if "anyone" in there:
                 out["anyone"] = min(out.values())
             return out
@@ -516,8 +530,9 @@ class Service:
                 return base * min(MAX_BACKOFF, 1 + self.fails)
             if self.followed():
                 return TRACK_S
-            if any(self.comings().values()):
-                return min(base, COMING_S)
+            soon = min([m for m in self.etas().values() if m] + [presence.NOT_COMING])
+            if soon < presence.NOT_COMING:
+                return min(base, TRACK_S if soon <= 10 else COMING_S)
             if c["enabled"] and now_within(c):
                 return max(base, c["night"] * 60)
             return max(base, c["home"] * 60) if c["enabled"] and self.all_home() else base
@@ -712,8 +727,8 @@ class Service:
                 if hit:
                     came = not self.in_wifi(s)
                     s["wifi_ts"], s["silent"], s["wifi_on"] = int(now), False, True
-                    for k in ("trail", "stay"):
-                        s.pop(k, None)
+                    self.arrive(s, int(now))
+                    s.pop("stay", None)
                     if self.cfg["zones"]:
                         s["zone"] = self.cfg["zones"][0]["id"]
                     if came:
@@ -1237,6 +1252,8 @@ class Service:
                 if new["zones"] != old["zones"]:
                     s["zone"] = new["zones"][0]["id"] if new["zones"] and self.in_wifi(s) else geo.decide(geo.UNKNOWN, s["loc"], new["zones"]) if s.get("loc") else geo.UNKNOWN
                     s.pop("trail", None)                     # distances from another place
+                    if [(z["lat"], z["lon"]) for z in new["zones"][:1]] != [(z["lat"], z["lon"]) for z in old["zones"][:1]]:
+                        s.pop("trips", None)
                 if not new["address"]:                       # switched off: the looked up addresses go too
                     s.pop("addr", None)
                 if not new["places"]:

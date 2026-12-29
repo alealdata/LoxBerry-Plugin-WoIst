@@ -272,24 +272,57 @@ class New(test_woist.Base):
         self.go(self.a, 9000)
         self.s.publish()
         self.assertEqual((self.s.comings(), self.s.sent["presence/anna/coming"]), ({"anna": 1}, 1))
-        self.assertEqual((self.s.sent["presence/anna/eta"], self.s.sent["presence/anyone/eta"], self.ask("get")["eta"]["anna"]), (9, 9, 9), "9 km with 11 km in 10 min")
+        n = self.s.sent["presence/anna/eta"]
+        self.assertTrue(8 <= n <= 15)
+        self.assertEqual((self.s.sent["presence/anyone/eta"], self.ask("get")["eta"]["anna"]), (n, n))
         for kind, text in (("udp", 'Check="presence anna eta=\\v"'), ("mqtt", "presence/anyone/eta="), ("udp", "presence anyone last="), ("mqtt", "presence/anyone/first=")):
             self.assertIn(text, self.ask("template", kind=kind)["xml"])
         self.assertEqual(self.ask("template", kind="udp")["xml"].count('DefVal="999"'), 2)
         self.s.cfg["saver"].update(ALWAYS)
-        self.assertEqual(self.s.pause(), 300, "coming home, also at night: more often")
+        self.assertEqual(self.s.pause(), 120 if n <= 10 else 300, "coming home, also at night: more often")
         self.st(self.a)["loc"]["ts"] -= 60
         self.go(self.a, 0)
         self.assertEqual((self.s.comings(), "trail" in self.st(self.a)), ({"anna": 0}, False))
         self.assertEqual(self.s.etas(), {"anna": 0, "anyone": 0})
 
     def test_eta(self):
-        e = lambda *m, age=0, step=600: presence.eta([[i * step, x] for i, x in enumerate(m)], (len(m) - 1) * step + age, 1200)  # noqa: E731
-        self.assertEqual([e(20000, 14000), e(20000, 14000, age=300), e(20000, 19500), e(), e(3000, 200, age=900)], [24, 19, 999, 999, 1])
-        self.assertEqual(e(40000, 40000, 20000, 10000), 7, "waiting before the start does not count")
-        self.assertEqual(e(20000, 10000, 10000), 20, "a break: the average since the start")
-        self.assertEqual(e(40000, 39000, 38000, 37000, 28000, 19000, 10000), 12, "only the last half hour")
-        self.assertLessEqual(e(900000, 700000, step=2600), 998)
+        e = lambda *m, age=0, step=600, trips=(): presence.eta([[i * step, x] for i, x in enumerate(m)], (len(m) - 1) * step + age, 1200, trips)  # noqa: E731
+        self.assertEqual([e(20000, 19500), e(), e(20000), e(3000, 200, age=900)], [999, 999, 999, 1])
+        self.assertTrue(15 <= e(20000, 14000) <= 26 and e(20000, 14000, age=300) == e(20000, 14000) - 5)
+        self.assertNotEqual(e(1000, 5000, 6500, 1400, step=200), 999, "the way there came past the same distances")
+        self.assertEqual(e(40000, 40000, 20000, 10000), e(40000, 20000, 10000), "waiting before the start does not count")
+        self.assertEqual(e(20000, 10000, 10000, 10000), e(20000, 10000), "neither does a break")
+        self.assertEqual(e(3000, 2400, 1800), 30, "on foot: as fast as before")
+        slow, fast = [[10000, 2500]] * 3, [[10000, 500]] * 3
+        self.assertTrue(e(20000, 10000, trips=slow) > e(20000, 10000) > e(20000, 10000, trips=fast))
+        self.assertEqual(e(20000, 10000, trips=slow[:2]), e(20000, 10000), "two trips are too few")
+        self.assertEqual(e(60000, 40000, trips=slow), e(60000, 40000), "another distance")
+
+    def test_learn(self):
+        way = [[0, 300], [600, 9000], [1200, 9000], [1500, 6000], [1800, 3000], [1920, 1000]]
+        self.assertEqual(presence.learn(way, 2040, []), [[6000, 480], [3000, 180]], "arrival in the middle, no way there, nothing close")
+        for trail, home in (([], 100), (way[:2], 700), (way, 5000), (way, 1900), ([[0, 9000], [600, 8800]], 700)):
+            self.assertEqual(presence.learn(trail, home, [[1, 1]]), [[1, 1]])
+        self.assertEqual(len(presence.learn(way, 2040, [[5000, 500]] * 60)), 60)
+
+    def test_learn_service(self):
+        self.link("any", self.a["key"], self.b["key"])
+        self.st(self.a)["loc"]["ts"] -= 7200
+        for metres, ago in ((9000, 20), (6000, 15), (3000, 10)):
+            self.go(self.a, metres, ago)
+        self.st(self.b)["trail"] = [[int(time.time()) - 1200, 9000], [int(time.time()) - 900, 6500]]       # the watch lags behind
+        now = self.s.etas()["anna"]
+        self.assertEqual(now, presence.eta(self.st(self.a)["trail"], time.time(), 1200), "the latest position decides")
+        self.assertEqual(self.s.pause(), 120, "nearly there")
+        self.go(self.a, 0, 6)
+        self.assertEqual([m for m, _ in self.st(self.a)["trips"]], [6000, 3000])
+        self.assertNotIn("trail", self.st(self.a))
+        self.assertNotIn("trips", str(self.ask("get")))
+        z = self.s.cfg["zones"][0]
+        self.ask("save_zones", zones=[dict(z, radius=z["radius"] + 50)])
+        self.assertIn("trips", self.st(self.a), "only the size changed")
+        self.ask("save_zones", zones=[dict(z, lat=z["lat"] + 0.01)])
+        self.assertNotIn("trips", self.st(self.a), "another home")
 
     def test_house(self):
         h, s, log = presence.house, {}, []
