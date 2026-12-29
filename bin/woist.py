@@ -30,7 +30,7 @@ import tags as tagmod  # noqa: E402
 import udp  # noqa: E402
 from cloud import Cloud, NeedCode, NeedLogin, Temporary  # noqa: E402
 
-VERSION = "0.3.0"
+VERSION = "0.3.1"
 FOLDER = os.path.basename(BINDIR)
 LBHOME = os.environ.get("LBHOMEDIR") or os.path.abspath(os.path.join(BINDIR, "..", "..", ".."))
 CFG_FILE = os.path.join(LBHOME, "config", "plugins", FOLDER, "woist.json")

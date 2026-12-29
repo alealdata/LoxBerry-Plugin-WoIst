@@ -14,6 +14,8 @@ old = os.path.join(woist.BACKUP_DIR, "20261228-181500-0.2.0")
 woist.write_json(os.path.join(old, "woist.json"), {"zones": [{"id": 1, "name": "Zuhause", "lat": 48.20849, "lon": 16.37208, "radius": 150}], "devices": [{"key": "handy", "name": "Handy", "src": "icloud", "ref": "A1", "match": [], "person": "Anna", "enabled": True}]})
 S = fake.service()
 S.cfg["mqtt"]["enabled"] = False
+S.cloud.devices += [fake.raw("E5", "iPhone von Test", deviceDisplayName="iPhone SE", deviceStatus="201", location=None, batteryStatus="Unknown"),       # replaced by A1
+                    fake.raw("F6", "Reisehandy", deviceStatus="201", location=None)]                                                                   # only switched off
 woist.address.lookup = lambda lat, lon, acc, version: "Beispielgasse 1, 1190 Wien"
 for t in (S.cloud_loop, S.tag_loop, S.address_loop):
     threading.Thread(target=t, daemon=True).start()

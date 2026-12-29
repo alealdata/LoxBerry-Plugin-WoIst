@@ -60,6 +60,13 @@ function bindLogin() {
 
 // ------------------------------------------------------------------ overview
 const placeOf = d => { const v = d.values; return v.home ? "Zu Hause" : v.zone > 0 ? esc(v.zone_name) : v.zone === 0 ? "Unterwegs" : !d.loc ? "Keine Position" : d.near ? "Nahe " + esc(d.near) : D.config.zones.length ? "Position ungenau" : "Keine Zone"; };
+// replaced by a newer device of the same name: silent for a week, while the other one reports
+const OLD = "Altes Gerät, wird nicht mehr benützt";
+const silent = d => !d.values.online && (!d.loc || d.values.age > 10080);
+const isOld = d => {
+  const [name, model, owner] = d.match || [], kind = m => String(m || "").split(" ")[0];
+  return d.src === "icloud" && !!name && silent(d) && D.devices.some(x => x !== d && x.src === "icloud" && x.match && x.match[0] === name && x.match[2] === owner && kind(x.match[1]) === kind(model) && !silent(x) && x.loc);
+};
 const addressOf = d => d.address && !(d.values.zone > 0) ? (d.values.accuracy > 100 ? "etwa " : "") + esc(d.address) : "";
 // devices by person, those without one last
 function byPerson(list, of) {
@@ -96,7 +103,7 @@ function overview() {
     const v = d.values, l = d.loc;
     const info = [v.distance !== undefined && !v.home ? `${km(v.distance)} entfernt` : "", l ? ago(v.age) : "", l ? `auf ${num(v.accuracy)}\u00a0m genau` : ""].filter(Boolean).join(" · ");
     const akku = v.battery === undefined ? "" : `Akku ${d.src === "tag" ? "etwa " : ""}${v.battery}\u00a0%${v.charging ? ", lädt" : ""}`;
-    return `<section class="ds-card"><h2 class="ds-title">${esc(d.name)}</h2><div class="wo-place">${placeOf(d)}</div>${l ? `<a href="index.php?tab=map&amp;device=${esc(d.key)}">${addressOf(d) || "Auf der Karte zeigen"}</a>` : ""}<div class="ds-label">${info}${akku ? "<br>" + akku : ""}</div>
+    return `<section class="ds-card"><h2 class="ds-title">${esc(d.name)}</h2><div class="wo-place">${placeOf(d)}</div>${l ? `<a href="index.php?tab=map&amp;device=${esc(d.key)}">${addressOf(d) || "Auf der Karte zeigen"}</a>` : ""}<div class="ds-label">${isOld(d) ? OLD + (info ? "<br>" : "") : ""}${info}${akku ? "<br>" + akku : ""}</div>
       ${d.sound ? `<div class="wo-btns"><button class="ds-btn off" data-sound="${esc(d.key)}">Ton abspielen</button></div>` : ""}</section>`;
   };
   if (act.length && D.config.presence.length) s += `<div class="wo-here">${D.config.presence.map(r => `<a href="index.php?tab=presence" class="${D.present[r.key] ? "yes" : ""}"><b>${esc(r.name)}</b> ${presentText(r)}</a>`).join("")}</div>`;
@@ -257,7 +264,7 @@ function map() {
   if (first) { showAll(); const k = new URLSearchParams(location.search).get("device"); if (k) showDevice(k); if (new URLSearchParams(location.search).get("zone") === "new") editZone(0); }
   pins();
   const act = D.devices.filter(d => d.enabled), more = D.found.length;
-  const row = d => `<div class="ds-row"><div class="ds-row-main"><div class="ds-row-name">${esc(d.name)}</div><div class="ds-label">${d.loc ? `${[placeOf(d), addressOf(d)].filter(Boolean).join(" · ")} · ${ago(d.values.age)}${d.values.distance !== undefined && !d.values.home ? ` · ${km(d.values.distance)} entfernt` : ""}` : "Noch keine Position"}</div></div>${d.loc ? `<button class="ds-btn off" data-show="${esc(d.key)}">Zeigen</button>` : ""}</div>`;
+  const row = d => `<div class="ds-row"><div class="ds-row-main"><div class="ds-row-name">${esc(d.name)}</div><div class="ds-label">${d.loc ? `${[placeOf(d), addressOf(d)].filter(Boolean).join(" · ")} · ${ago(d.values.age)}${d.values.distance !== undefined && !d.values.home ? ` · ${km(d.values.distance)} entfernt` : ""}${isOld(d) ? " · " + OLD : ""}` : isOld(d) ? OLD : "Noch keine Position"}</div></div>${d.loc ? `<button class="ds-btn off" data-show="${esc(d.key)}">Zeigen</button>` : ""}</div>`;
   const zoneRows = D.config.zones.map((z, i) => `<div class="ds-row"><div class="ds-row-main"><div class="ds-row-name">${esc(z.name)}</div><div class="ds-label">${i ? "" : "Zuhause · "}Nr. ${z.id} · Radius ${num(z.radius)}\u00a0m</div></div><button class="ds-btn off" data-zone="${z.id}">Ändern</button></div>`).join("");
   $("m-list").innerHTML = card("Zonen", zoneRows || `<p class="ds-label">Noch keine Zone. Die erste ist dein Zuhause.</p>`) + byPerson(act).map(([p, list]) => card("", `<div class="wo-head"><h2 class="ds-title">${personName(p)}</h2>${list.filter(d => d.loc).length > 1 ? `<button class="ds-btn off" data-person="${esc(p)}">Alle zeigen</button>` : ""}</div>` + list.map(row).join(""))).join("")
     + (more || !act.length ? `<p class="ds-label" style="margin-top:12px">${more ? `${more} ${more === 1 ? "weiteres Gerät" : "weitere Geräte"} im Apple-Account nicht ausgewählt.` : "Noch kein Gerät ausgewählt."} <a href="index.php?tab=devices">Geräte auswählen</a></p>` : "");
@@ -276,7 +283,7 @@ function presence() {
   // an old iPhone in a drawer would keep the person at home for ever
   const carried = d => /iphone|watch/i.test((d.match || [])[1] || "") && d.loc && d.values.age < 1440;
   const missing = byPerson(act.filter(carried)).filter(([p]) => p && !R.some(r => r.name === p));
-  const box = (r, i, d) => `<label class="ds-check"><input type="checkbox" data-dev="${i}" value="${esc(d.key)}" ${r.devices.includes(d.key) ? "checked" : ""}><span>${esc(d.name)}<br><span class="ds-hint">${placeOf(d)}</span></span></label>`;
+  const box = (r, i, d) => `<label class="ds-check"><input type="checkbox" data-dev="${i}" value="${esc(d.key)}" ${r.devices.includes(d.key) ? "checked" : ""}><span>${esc(d.name)}<br><span class="ds-hint">${isOld(d) ? OLD : placeOf(d)}</span></span></label>`;
   // devices of the person first, the others can be opened
   const boxes = (r, i) => {
     const near = act.filter(d => r.devices.includes(d.key) || d.person && d.person === r.name), rest = act.filter(d => !near.includes(d));
@@ -314,7 +321,7 @@ function presence() {
 // ------------------------------------------------------------------ devices
 function devices() {
   const row = d => `<div class="ds-row"><span class="ds-dot ${d.enabled ? "" : "off"}"></span>
-    <div class="ds-row-main"><div class="wo-two">${field("Name", input("n-" + d.key, d.name, 'maxlength="40"'))}${field("Person", input("p-" + d.key, d.person, 'maxlength="40" list="wo-people" placeholder="Ohne Person"'))}</div><div class="ds-label">${d.src === "tag" ? "Tag" : esc([(d.match || [])[1], (d.match || [])[2]].filter(Boolean).join(", "))} · Kennung <code>${esc(d.key)}</code> · ${d.enabled ? "aktiv" : "aus"}</div></div>
+    <div class="ds-row-main"><div class="wo-two">${field("Name", input("n-" + d.key, d.name, 'maxlength="40"'))}${field("Person", input("p-" + d.key, d.person, 'maxlength="40" list="wo-people" placeholder="Ohne Person"'))}</div><div class="ds-label">${d.src === "tag" ? "Tag" : esc([(d.match || [])[1], (d.match || [])[2]].filter(Boolean).join(", "))} · Kennung <code>${esc(d.key)}</code> · ${d.enabled ? "aktiv" : "aus"}${isOld(d) ? `<br><b>${OLD}</b>` : ""}</div></div>
     <div class="wo-btns"><button class="ds-btn" data-save="${esc(d.key)}">Speichern</button><button class="ds-btn off" data-toggle="${esc(d.key)}">${d.enabled ? "Ausschalten" : "Einschalten"}</button><button class="ds-btn off" data-del="${esc(d.key)}">Entfernen</button></div></div>`;
   const grouped = (list, fn) => { const g = byPerson(list); return g.map(([p, l]) => (g.length > 1 || p ? `<h3 class="wo-person">${personName(p)}</h3>` : "") + l.map(fn).join("")).join(""); };
   const people = [...new Set([...D.devices, ...D.found].map(d => d.person).filter(Boolean))].sort((a, b) => a.localeCompare(b, "de"));
