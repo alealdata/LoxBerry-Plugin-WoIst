@@ -3,6 +3,7 @@ import json
 import os
 import sys
 import threading
+import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
 
@@ -17,7 +18,21 @@ S.cfg["mqtt"]["enabled"] = False
 S.cloud.devices += [fake.raw("E5", "iPhone von Test", deviceDisplayName="iPhone SE", deviceStatus="201", location=None, batteryStatus="Unknown"),       # replaced by A1
                     fake.raw("F6", "Reisehandy", deviceStatus="201", location=None)]                                                                   # only switched off
 woist.address.lookup = lambda lat, lon, acc, version: "Beispielgasse 1, 1190 Wien"
-for t in (S.cloud_loop, S.tag_loop, S.address_loop):
+woist.TRACK_S, woist.SETTLE_S = 3, 1
+poll, n = S.cloud.poll, [0]
+
+
+def moving(locate):
+    """Bert is on the way home"""
+    n[0] += 1
+    S.cloud.devices[3]["location"].update(latitude=48.2105 + max(0, 12 - n[0]) * 0.0012, longitude=16.376 + max(0, 12 - n[0]) * 0.0021, timeStamp=time.time() * 1000)
+    return poll(locate)
+
+
+S.cloud.poll = moving
+woist.wifi.ANSWER_S, woist.wifi.EVERY_S = 0, 3
+woist.wifi.knock, woist.wifi.answered = lambda ips: None, lambda: {"192.168.1.50": "02:00:00:00:00:01"}
+for t in (S.cloud_loop, S.tag_loop, S.address_loop, S.wifi_loop):
     threading.Thread(target=t, daemon=True).start()
 
 

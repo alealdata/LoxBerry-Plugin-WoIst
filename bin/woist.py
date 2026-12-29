@@ -28,9 +28,10 @@ import geo  # noqa: E402
 import presence  # noqa: E402
 import tags as tagmod  # noqa: E402
 import udp  # noqa: E402
+import wifi  # noqa: E402
 from cloud import Cloud, NeedCode, NeedLogin, Temporary  # noqa: E402
 
-VERSION = "0.3.1"
+VERSION = "0.4.0"
 FOLDER = os.path.basename(BINDIR)
 LBHOME = os.environ.get("LBHOMEDIR") or os.path.abspath(os.path.join(BINDIR, "..", "..", ".."))
 CFG_FILE = os.path.join(LBHOME, "config", "plugins", FOLDER, "woist.json")
@@ -49,11 +50,16 @@ FULL_S = 300                 # everything is sent again this often
 SETTLE_S = 20                # the devices need a moment to answer a request for their position
 REFRESH_PAUSE_S, SOUND_PAUSE_S = 60, 10
 MAX_BACKOFF = 6
-FIELDS = ("home", "zone", "distance", "battery", "charging", "accuracy", "age", "online", "zone_name", "name", "lat", "lon")
-LABELS = {"home": "zu Hause", "zone": "Zone-Nr. (0 = unterwegs, -1 = unbekannt)", "distance": "Entfernung in km", "battery": "Akku in %", "charging": "lädt",
+TRACK_S, TRACK_MIN, TRACK_KEEP_S = 120, (30, 60, 120, 240), 86400        # following a device: pause, choices, how long its way is kept
+WIFI_POLL_S = 1200            # an iPhone that left the network causes a query at most this often
+TRAIL_ACC_M = 500
+FIELDS = ("home", "zone", "distance", "battery", "charging", "battery_low", "wifi", "accuracy", "age", "online", "zone_name", "name", "lat", "lon")
+LABELS = {"home": "zu Hause", "zone": "Zone-Nr. (0 = unterwegs, -1 = unbekannt)", "distance": "Entfernung in km", "battery": "Akku in %", "charging": "lädt", "battery_low": "Akku-Warnung", "wifi": "im WLAN",
           "accuracy": "Genauigkeit in m", "age": "Alter der Position in min", "online": "erreichbar", "lat": "Breitengrad", "lon": "Längengrad"}
 DEFAULTS = {
-    "interval": 10, "locate": True, "family": False, "coords": False, "address": False, "tag_interval": 30, "trigger_key": "",
+    "interval": 10, "locate": True, "family": False, "coords": False, "address": False, "tag_interval": 30, "trigger_key": "", "silent_h": 3,
+    "saver": {"enabled": True, "home": 30, "night": 60, "from": "23:00", "to": "06:00"},
+    "battery": {"enabled": True, "below": 20, "from": "20:00", "to": "23:00"},
     "mqtt": {"enabled": True, "prefix": "woist"},
     "udp": {"enabled": False, "ms": "1", "port": 7073},
     "zones": [], "devices": [], "presence": [],
@@ -160,7 +166,7 @@ class Mqtt:
             return
         self.connected, self.error = True, ""
         c.publish(self.prefix + "/service/online", "1", qos=1, retain=True)
-        c.subscribe(self.prefix + "/+/cmd/+", qos=1)
+        c.subscribe([(self.prefix + "/+/cmd/+", 1), (self.prefix + "/presence/+/cmd/+", 1)])
         log("INFO", "MQTT verbunden")
         self.on_connect_cb()
 
@@ -171,9 +177,11 @@ class Mqtt:
 
     def _on_message(self, c, userdata, msg):
         part = msg.topic[len(self.prefix) + 1:].split("/")
+        person = len(part) == 4 and part[0] == "presence"
+        part = part[1:] if person else part
         if len(part) != 3 or part[1] != "cmd" or msg.retain or msg.payload.strip() in (b"", b"0"):
             return                                           # a retained or "0" command is no command
-        threading.Thread(target=self.on_command, args=(part[0], part[2]), daemon=True).start()
+        threading.Thread(target=self.on_command, args=(part[0], part[2], person), daemon=True).start()
 
     def publish(self, topic, value, retain=True):
         if self.client and self.connected:
@@ -217,6 +225,20 @@ def num_in(d, k, low, high, name):
     return v
 
 
+def model(dev):
+    """iPhone, Apple, iPad ...: first word of the model"""
+    return (str((dev.get("match") or ["", ""])[1]).split() or [""])[0]
+
+
+def carried(dev):
+    return dev["src"] == "icloud" and (model(dev) == "iPhone" or "Watch" in str((dev.get("match") or ["", ""])[1]))
+
+
+def now_within(c):
+    t = time.localtime()
+    return presence.within(t.tm_hour * 60 + t.tm_min, c["from"], c["to"])
+
+
 class Service:
     def __init__(self, cloud=None, tags=None):
         self.cfg = load_config()
@@ -238,6 +260,7 @@ class Service:
         self.wake, self.tag_wake = threading.Event(), threading.Event()
         self.running, self.fails, self.tag_fails, self.asked, self.sounded = True, 0, 0, 0, {}
         self.mqtt, self.sent, self.full_ts, self.udp_error, self.counter = None, {}, 0, "", 0
+        self.wifi_wake, self.wifi_polled, self.wifi_other, self.wifi_error = threading.Event(), 0, set(), ""
         self.pending = None                                   # account of a sign-in that still waits for its code
 
     # -------------------------------------------------------------- state
@@ -265,13 +288,57 @@ class Service:
                 if v is not None:
                     s[k] = v
             if loc and loc["ts"] >= (s.get("loc") or {}).get("ts", 0):
+                new = loc["ts"] > (s.get("loc") or {}).get("ts", 0)
                 s["loc"] = loc
-                s["zone"] = geo.decide(s.get("zone", geo.UNKNOWN), loc, self.cfg["zones"])
+                if loc["ts"] > s.get("wifi_ts", 0):          # a position from before the arrival in the WLAN says nothing any more
+                    s["zone"] = geo.decide(s.get("zone", geo.UNKNOWN), loc, self.cfg["zones"])
+                if new:
+                    self.keep_way(s, loc)
+
+    def keep_way(self, s, loc):
+        """distances of the last hour, to notice somebody coming home, and the way of a device that is being followed"""
+        zones, t = self.cfg["zones"], s.get("track")
+        if not zones or s["zone"] == zones[0]["id"] or self.in_wifi(s):
+            s.pop("trail", None)
+        elif loc["acc"] <= TRAIL_ACC_M:
+            span = max(2700, 150 * self.away_pause())
+            s["trail"] = [x for x in s.get("trail", []) if loc["ts"] - x[0] <= span][-60:] + [[loc["ts"], round(geo.distance(loc["lat"], loc["lon"], zones[0]["lat"], zones[0]["lon"]))]]
+        if t and loc["ts"] <= t["until"]:
+            t["points"].append([loc["ts"], loc["lat"], loc["lon"], loc["acc"]])
+
+    def away_pause(self):
+        """minutes between two queries while somebody is out"""
+        c = self.cfg["saver"]
+        return max(self.cfg["interval"], c["night"]) if c["enabled"] and now_within(c) else self.cfg["interval"]
+
+    @staticmethod
+    def in_wifi(s):
+        return time.time() - s.get("wifi_ts", 0) < wifi.HOLD_S
+
+    def longest(self):
+        """longest planned pause between two queries in minutes"""
+        c = self.cfg
+        return max([c["interval"]] + ([c["saver"]["home"], c["saver"]["night"]] if c["saver"]["enabled"] else []))
+
+    def mark_silent(self, src):
+        """devices that have not reported for hours no longer count for the presence. Only judged after a successful query,
+        so a failure of Apple never turns anybody into away"""
+        with self.lock:
+            limit = 60 * max(self.cfg["silent_h"] * 60, 2 * (self.longest() if src == "icloud" else self.cfg["tag_interval"]) + 15)
+            for d in self.cfg["devices"]:
+                s = self.state.get(d["key"])
+                if s is not None and d["src"] == src:
+                    s["silent"] = bool(self.cfg["silent_h"]) and time.time() - max((s.get("loc") or {}).get("ts", 0), s.get("wifi_ts", 0)) > limit
 
     def values(self, dev):
         """what is sent for a device; only what is known"""
         s = self.state.get(dev["key"]) or {}
         out = {"name": dev["name"], "zone": s.get("zone", geo.UNKNOWN)}
+        here = bool(dev.get("wifi")) and self.in_wifi(s)
+        if dev.get("wifi"):
+            out["wifi"] = int(here)
+            if here and self.cfg["zones"]:                   # the WLAN is quicker than the position
+                out["zone"] = self.cfg["zones"][0]["id"]
         names = {z["id"]: z["name"] for z in self.cfg["zones"]}
         out["zone_name"] = names.get(out["zone"], "unterwegs" if out["zone"] == geo.AWAY else "unbekannt")
         if out["zone"] != geo.UNKNOWN and self.cfg["zones"]:
@@ -284,15 +351,18 @@ class Service:
             out["accuracy"], out["age"] = int(loc["acc"]), max(0, int((time.time() - loc["ts"]) / 60))
             if self.cfg["zones"]:
                 z = self.cfg["zones"][0]
-                out["distance"] = round(geo.distance(loc["lat"], loc["lon"], z["lat"], z["lon"]) / 1000, 2)
+                out["distance"] = 0.0 if here or out.get("home") and s.get("wifi_ts", 0) >= loc["ts"] else round(geo.distance(loc["lat"], loc["lon"], z["lat"], z["lon"]) / 1000, 2)
             if self.cfg["coords"]:
                 out["lat"], out["lon"] = round(loc["lat"], 6), round(loc["lon"], 6)
+        b = self.cfg["battery"]
+        if b["enabled"] and carried(dev) and "battery" in out:
+            out["battery_low"] = int(out["battery"] < b["below"] and not out.get("charging") and out.get("home") == 1 and out.get("online") == 1 and not s.get("silent") and now_within(b))
         return out
 
     def presences(self):
         """answer of every link. As long as the devices leave it open, the last answer stays"""
         with self.lock:
-            home = {d["key"]: self.values(d).get("home") for d in self.cfg["devices"] if d["enabled"]}
+            home = {d["key"]: self.values(d).get("home") for d in self.cfg["devices"] if d["enabled"] and not (self.state.get(d["key"]) or {}).get("silent")}
             was, self.present = self.present, {}
             for r in self.cfg["presence"] if self.cfg["zones"] else ():
                 v = presence.decide(r["mode"], r["count"], [home[k] for k in r["devices"] if k in home])
@@ -308,6 +378,76 @@ class Service:
                 out["anyone"] = 0
             return out
 
+    def comings(self):
+        """who is on the way home: {link: 1 or 0}"""
+        with self.lock:
+            now, there, fresh, on = time.time(), self.presences(), max(1200, 90 * self.away_pause()), {d["key"] for d in self.cfg["devices"] if d["enabled"]}
+            way = lambda s: not s.get("silent") and presence.coming(s.get("trail", []), now, fresh)  # noqa: E731
+            return {r["key"]: int(there[r["key"]] == 0 and any(way(self.state.get(k) or {}) for k in r["devices"] if k in on)) for r in self.cfg["presence"] if r["key"] in there}
+
+    def all_home(self):
+        with self.lock:
+            if self.cfg["presence"]:
+                there = self.presences()
+                return all(there.get(r["key"]) == 1 for r in self.cfg["presence"])
+            home = [self.values(d).get("home") for d in self.cfg["devices"] if d["enabled"] and carried(d) and not (self.state.get(d["key"]) or {}).get("silent")]
+            return bool(home) and all(h == 1 for h in home)
+
+    def pause(self):
+        """seconds until the next query of the Apple devices"""
+        with self.lock:
+            base, c = self.cfg["interval"] * 60, self.cfg["saver"]
+            if self.fails:
+                return base * min(MAX_BACKOFF, 1 + self.fails)
+            if self.followed():
+                return TRACK_S
+            if c["enabled"] and now_within(c):
+                return base if any(self.comings().values()) else max(base, c["night"] * 60)
+            return max(base, c["home"] * 60) if c["enabled"] and self.all_home() else base
+
+    # -------------------------------------------------------------- following a device for a while
+
+    def followed(self):
+        return any(s.get("track") and s["track"]["until"] > time.time() for s in self.state.values())
+
+    def drop_ways(self):
+        """the way of a device is deleted a day after the end"""
+        with self.lock:
+            old = [s for s in self.state.values() if s.get("track") and s["track"]["until"] + TRACK_KEEP_S < time.time()]
+            for s in old:
+                del s["track"]
+            if old:
+                self.save_state()
+
+    def op_track(self, q):
+        with self.lock:
+            d = next((x for x in self.cfg["devices"] if x["key"] == q.get("key") and x["enabled"] and x["src"] == "icloud"), None)
+            if not d:
+                raise Bad("Dieses Gerät lässt sich nicht verfolgen")
+            s, now = self.state.setdefault(d["key"], {"zone": geo.UNKNOWN}), int(time.time())
+            if q.get("minutes") == 0:
+                if s.get("track"):
+                    s["track"]["until"] = min(s["track"]["until"], now)
+                text = "Tracking beendet"
+            else:
+                if type(q.get("minutes")) is not int or q["minutes"] not in TRACK_MIN:
+                    raise Bad("Unbekannte Dauer")
+                if self.auth["state"] != "ok":
+                    raise NeedLogin("Bitte melde dich an")
+                loc = s.get("loc")
+                s["track"] = {"from": now, "until": now + q["minutes"] * 60, "points": [[loc["ts"], loc["lat"], loc["lon"], loc["acc"]]] if loc else []}
+                text = "Tracking läuft"
+            self.save_state()
+        log("INFO", "%s: %s" % (d["key"], text))
+        self.wake.set()
+        return {"text": text}
+
+    def op_track_clear(self, q):
+        with self.lock:
+            (self.state.get(text_in(q, "key")) or {}).pop("track", None)
+            self.save_state()
+        return {}
+
     def publish(self, full=False):
         with self.lock:
             full = full or time.time() - self.full_ts >= FULL_S
@@ -318,6 +458,7 @@ class Service:
                 if d["enabled"]:
                     out.update(("%s/%s" % (d["key"], k), v) for k, v in self.values(d).items())
             out.update(("presence/" + k, v) for k, v in self.presences().items())
+            out.update(("presence/%s/coming" % k, v) for k, v in self.comings().items())
             out["service/login"] = int(self.auth["state"] in ("login", "code") or self.tag_auth["state"] in ("login", "code"))
             out["service/error"] = int(bool(self.error or self.tag_error))
             new = {k: v for k, v in out.items() if full or self.sent.get(k) != v}
@@ -396,6 +537,8 @@ class Service:
                     self.save()
                 if f and d["enabled"]:
                     self.update(d, f["loc"], f["battery"], f["charging"], f["status"] == "online")
+            if not locate:                                   # otherwise the answers of the devices are still on their way
+                self.mark_silent("icloud")
             self.save_state()
         self.publish()
         return True
@@ -418,7 +561,61 @@ class Service:
                 self.asked = 0
                 if self.poll(locate) and locate and not self.wake.wait(SETTLE_S) and self.running:
                     self.poll(False)
-            self.wake.wait(self.cfg["interval"] * 60 * min(MAX_BACKOFF, 1 + self.fails))
+            start = time.monotonic()                         # the pause may change meanwhile: somebody leaves, the night ends
+            while self.running and time.monotonic() - start < self.pause() and not self.wake.wait(min(20, self.pause())):
+                pass
+
+    # -------------------------------------------------------------- WLAN
+
+    def look_wifi(self):
+        """iPhones with a known address in the home network"""
+        with self.lock:
+            todo = [(d["key"], d["wifi"]["ip"]) for d in self.cfg["devices"] if d["enabled"] and d.get("wifi")]
+        if not todo:
+            return
+        wifi.knock([ip for _, ip in todo])
+        time.sleep(wifi.ANSWER_S)
+        there, now, left = wifi.answered(), time.time(), False
+        with self.lock:
+            for d in self.cfg["devices"]:
+                if (d["key"], (d.get("wifi") or {}).get("ip")) not in todo or not d["enabled"]:
+                    continue
+                s, mac = self.state.setdefault(d["key"], {"zone": geo.UNKNOWN}), there.get(d["wifi"]["ip"])
+                if mac and not d["wifi"].get("mac"):
+                    d["wifi"]["mac"] = mac
+                    self.save()
+                self.wifi_other.discard(d["key"])
+                if mac and mac != d["wifi"]["mac"]:          # the router gave the address to somebody else
+                    self.wifi_other.add(d["key"])
+                    mac = None
+                if mac:
+                    came = not self.in_wifi(s)
+                    s["wifi_ts"], s["silent"] = int(now), False
+                    s.pop("trail", None)
+                    s["wifi_on"] = True
+                    if self.cfg["zones"]:
+                        s["zone"] = self.cfg["zones"][0]["id"]
+                    if came:
+                        self.save_state()
+                elif s.get("wifi_on") and not self.in_wifi(s):
+                    s["wifi_on"] = False
+                    left = True
+        if left and now - max(self.polled, self.wifi_polled) >= WIFI_POLL_S and not (self.cfg["saver"]["enabled"] and now_within(self.cfg["saver"])):
+            self.wifi_polled, self.asked = now, 1            # gone, or only asleep? The position tells
+            self.wake.set()
+        self.publish()
+
+    def wifi_loop(self):
+        while self.running:
+            self.wifi_wake.clear()
+            try:
+                self.look_wifi()
+                self.wifi_error = ""
+            except (OSError, ValueError, subprocess.SubprocessError) as e:
+                if not self.wifi_error:
+                    log("WARNING", "WLAN nicht abfragbar (%s)" % type(e).__name__)
+                self.wifi_error = "WLAN nicht abfragbar"
+            self.wifi_wake.wait(wifi.EVERY_S - wifi.ANSWER_S)
 
     # -------------------------------------------------------------- addresses
 
@@ -480,6 +677,7 @@ class Service:
                     write_json(self.tag_file(d["ref"]), data)
                     self.update(d, loc, battery)
                 self.tag_error, self.tag_fails, self.tag_polled = "", 0, int(time.time())
+            self.mark_silent("tag")
         self.save_state()
         self.publish()
 
@@ -496,13 +694,25 @@ class Service:
 
     # -------------------------------------------------------------- commands from Loxone
 
-    def command(self, key, what):
+    def command(self, key, what, person=False):
         try:
-            self.do(key, what)
+            self.do(key, what, person)
         except (Bad, NeedLogin, NeedCode, Temporary) as e:
             log("WARNING", "Befehl %s für %s: %s" % (what, key, e))
 
-    def do(self, key, what):
+    def phone_of(self, key):
+        """the iPhone a person uses now: of several the one that is reachable and reported last"""
+        r = next((x for x in self.cfg["presence"] if x["key"] == key), None)
+        if not r:
+            raise Bad("Person unbekannt")
+        phones = [d for d in self.cfg["devices"] if d["enabled"] and d["src"] == "icloud" and model(d) == "iPhone"]
+        mine = [d for d in phones if d["key"] in r["devices"]] or [d for d in phones if d.get("person") == r["name"]]
+        if not mine:
+            raise Bad("Für %s ist kein iPhone ausgewählt" % r["name"])
+        st = lambda d: self.state.get(d["key"]) or {}  # noqa: E731
+        return max(mine, key=lambda d: (bool(st(d).get("online")), max((st(d).get("loc") or {}).get("ts", 0), st(d).get("wifi_ts", 0))))["key"]
+
+    def do(self, key, what, person=False):
         if what == "refresh":
             if time.time() - self.polled < REFRESH_PAUSE_S:
                 return "Die Positionen sind gerade erst abgefragt worden"
@@ -513,6 +723,8 @@ class Service:
             return "Positionen werden abgefragt"
         if what != "sound":
             raise Bad("Unbekannter Befehl")
+        if person:
+            key = self.phone_of(key)
         d = next((x for x in self.cfg["devices"] if x["key"] == key and x["enabled"]), None)
         if not d:
             raise Bad("Gerät unbekannt")
@@ -556,10 +768,11 @@ class Service:
                 if loc and s.get("zone", geo.UNKNOWN) == geo.UNKNOWN:      # too coarse to say whether it is inside
                     near = sorted((m, z["name"]) for z in self.cfg["zones"] for m in [geo.distance(loc["lat"], loc["lon"], z["lat"], z["lon"])] if m - loc["acc"] <= z["radius"])
                 rows.append({"near": near[0][1] if near else "", "address": (self.address_of(s) or "") if self.cfg["address"] else "", "key": d["key"], "name": d["name"], "src": d["src"], "person": d.get("person", ""), "enabled": d["enabled"], "match": d.get("match"), "values": self.values(d), "loc": s.get("loc"),
+                             "silent": bool(s.get("silent")), "track": s.get("track"), "wifi": {"ip": d["wifi"]["ip"], "seen": s.get("wifi_ts", 0), "other": d["key"] in self.wifi_other} if d.get("wifi") else None,
                              "sound": next((f["sound"] for f in self.found if f["id"] == d["ref"]), False)})
             known = {d["ref"] for d in self.cfg["devices"]}
             return {"now": int(time.time()), "version": VERSION, "config": {k: v for k, v in self.cfg.items() if k != "devices"}, "devices": rows,
-                    "present": self.presences(), "found": [{k: f[k] for k in ("id", "name", "model", "owner", "person", "status")} | {"located": bool(f["loc"])} for f in self.found if f["id"] not in known],
+                    "present": self.presences(), "coming": self.comings(), "pause": self.pause() // 60, "all_home": self.all_home(), "wifi_error": self.wifi_error, "found": [{k: f[k] for k in ("id", "name", "model", "owner", "person", "status")} | {"located": bool(f["loc"])} for f in self.found if f["id"] not in known],
                     "auth": dict(self.auth, user=self.account.get("user", ""), stored=bool(self.account.get("password"))), "error": self.error, "polled": self.polled,
                     "backups": backup.listed(BACKUP_DIR), "undo": bool(self.before()),
                     "tags": dict(self.tag_auth, installed=tagmod.installed(), error=self.tag_error, polled=self.tag_polled),
@@ -634,14 +847,14 @@ class Service:
         return {"text": self.do("", "refresh")}
 
     def op_sound(self, q):
-        return {"text": self.do(text_in(q, "key"), "sound")}
+        return {"text": self.do(text_in(q, "person") or text_in(q, "key"), "sound", bool(q.get("person")))}
 
     def op_trigger(self, q):
         """from the page without login (Loxone virtual output), protected by the key"""
         import hmac
         if not hmac.compare_digest(str(q.get("key") or "").encode(), self.cfg["trigger_key"].encode()):
             raise Bad("Schlüssel falsch")
-        return {"text": self.do(text_in(q, "device"), text_in(q, "do"))}
+        return {"text": self.do(text_in(q, "person") or text_in(q, "device"), text_in(q, "do"), bool(q.get("person")))}
 
     def op_add_device(self, q):
         with self.lock:
@@ -665,7 +878,19 @@ class Service:
             name = text_in(q, "name", 40)
             if not d or not name:
                 raise Bad("Name fehlt")
-            d["name"], on = name, q.get("enabled") is True
+            on, w = q.get("enabled") is True, d.get("wifi")
+            if "wifi" in q:
+                w = self.check_wifi(text_in(q, "wifi"), d, self.cfg["devices"])
+            d["name"] = name
+            if w != d.get("wifi"):
+                d.pop("wifi", None)
+                if w:
+                    d["wifi"] = w
+                else:
+                    self.forget(d["key"], ("wifi",))
+                for k in ("wifi_ts", "wifi_on"):
+                    (self.state.get(d["key"]) or {}).pop(k, None)
+                self.wifi_wake.set()
             if "person" in q:
                 d["person"] = text_in(q, "person", 40)
             if d["enabled"] and not on:                      # switched off: nothing about it stays behind
@@ -676,6 +901,30 @@ class Service:
             self.save_state()
         self.wake.set()
         self.publish()
+        return {}
+
+    @staticmethod
+    def check_wifi(text, dev, devices):
+        """-> {"ip"} or None. The hardware address is learnt at the first answer; storing the same address again keeps it"""
+        if not text:
+            return None
+        ip = wifi.address(text)
+        if not ip or model(dev) != "iPhone":
+            raise Bad("WLAN-Adresse: Adresse des iPhones im Heimnetz erwartet, zum Beispiel 192.168.1.50")
+        if any(x is not dev and x["key"] != dev["key"] and (x.get("wifi") or {}).get("ip") == ip for x in devices):
+            raise Bad("Diese WLAN-Adresse gehört schon einem anderen Gerät")
+        old = dev.get("wifi") or {}
+        return dict(old) if old.get("ip") == ip else {"ip": ip}
+
+    def op_wifi_learn(self, q):
+        """the iPhone has a new hardware address: learn it again"""
+        with self.lock:
+            d = next((x for x in self.cfg["devices"] if x["key"] == q.get("key") and x.get("wifi")), None)
+            if not d:
+                raise Bad("Gerät nicht gefunden")
+            d["wifi"].pop("mac", None)
+            self.save()
+        self.wifi_wake.set()
         return {}
 
     def op_delete_device(self, q):
@@ -751,6 +1000,15 @@ class Service:
         new["interval"], new["tag_interval"] = int(num_in(q, "interval", 2, 240, "Abstand der Abfragen")), int(num_in(q, "tag_interval", 15, 720, "Abstand der Tag-Abfragen"))
         for k in ("locate", "family", "coords", "address"):
             new[k] = q.get(k) is True
+        new["silent_h"] = int(num_in(dict({"silent_h": new["silent_h"]}, **q), "silent_h", 0, 48, "Verstummte Geräte"))
+        for k, nums in (("saver", (("home", 2, 240, "Abstand, wenn alle zu Hause sind"), ("night", 2, 240, "Abstand nachts"))), ("battery", (("below", 5, 80, "Akku-Warnung"),))):
+            if isinstance(q.get(k), dict):
+                c = dict(DEFAULTS[k], **q[k])
+                new[k] = {"enabled": c["enabled"] is True, **{n: int(num_in(c, n, low, high, name)) for n, low, high, name in nums}}
+                for n in ("from", "to"):
+                    if not isinstance(c[n], str) or not re.fullmatch(r"([01]\d|2[0-3]):[0-5]\d", c[n]):
+                        raise Bad("Uhrzeit fehlt oder ist nicht lesbar")
+                    new[k][n] = c[n]
         m, u = q.get("mqtt"), q.get("udp")
         m, u = m if isinstance(m, dict) else {}, u if isinstance(u, dict) else {}
         prefix = text_in(m, "prefix", 40).strip("/")
@@ -770,7 +1028,7 @@ class Service:
             mqtt_changed, family_changed = new["mqtt"] != old["mqtt"], new["family"] != old["family"]
             for d in old["devices"]:
                 stays = now.get(d["key"]) == d["ref"]
-                self.forget(d["key"], FIELDS if mqtt_changed or not stays else () if new["coords"] or not old["coords"] else ("lat", "lon"))
+                self.forget(d["key"], FIELDS if mqtt_changed or not stays else (() if new["coords"] or not old["coords"] else ("lat", "lon")) + (() if new["battery"]["enabled"] else ("battery_low",)))
                 if not stays:
                     self.state.pop(d["key"], None)
             for r in new["presence"]:
@@ -778,14 +1036,15 @@ class Service:
             gone = [r["key"] for r in old["presence"] if mqtt_changed or r["key"] not in {x["key"] for x in new["presence"]}]
             if old["presence"] and (mqtt_changed or not new["presence"]):
                 gone.append("anyone")
-            self.forget("presence", gone)
+            self.forget("presence", gone + [k + "/coming" for k in gone if k != "anyone"])
             rule = lambda c: {r["key"]: (r["mode"], r["count"], r["devices"]) for r in c["presence"]}  # noqa: E731
             self.present = {k: v for k, v in self.present.items() if rule(old).get(k) == rule(new).get(k)}      # another rule starts afresh
             self.cfg = new
             self.save()
             for s in self.state.values():
                 if new["zones"] != old["zones"]:
-                    s["zone"] = geo.decide(geo.UNKNOWN, s["loc"], new["zones"]) if s.get("loc") else geo.UNKNOWN
+                    s["zone"] = new["zones"][0]["id"] if new["zones"] and self.in_wifi(s) else geo.decide(geo.UNKNOWN, s["loc"], new["zones"]) if s.get("loc") else geo.UNKNOWN
+                    s.pop("trail", None)                     # distances from another place
                 if not new["address"]:                       # switched off: the looked up addresses go too
                     s.pop("addr", None)
             self.save_state()
@@ -885,6 +1144,11 @@ class Service:
                 row = {"key": key, "name": name, "src": src, "ref": ref, "match": match, "enabled": d.get("enabled") is True}
                 if "person" in d:
                     row["person"] = text_in(d, "person", 40)
+                w = d.get("wifi")
+                if isinstance(w, dict) and src == "icloud":
+                    w = dict(self.check_wifi(text_in(w, "ip"), row, new["devices"]) or {}, **({"mac": w["mac"]} if isinstance(w.get("mac"), str) and re.fullmatch(r"[0-9a-f:]{17}", w["mac"]) else {}))
+                    if "ip" in w:
+                        row["wifi"] = w
                 new["devices"].append(row)
             new["presence"] = self.check_presence(cfg.get("presence", []), new["devices"])
             write_json(BEFORE_FILE, {"config": self.cfg, "tags": self.tag_data()})
@@ -1044,7 +1308,7 @@ class Service:
         for s in (signal.SIGTERM, signal.SIGINT):
             signal.signal(s, lambda *a: setattr(self, "running", False))
         self.start_mqtt()
-        for t in (self.serve, self.cloud_loop, self.tag_loop, self.address_loop):
+        for t in (self.serve, self.cloud_loop, self.tag_loop, self.address_loop, self.wifi_loop):
             threading.Thread(target=t, daemon=True).start()
         n = 0
         while self.running:
@@ -1052,6 +1316,7 @@ class Service:
                 self.counter = (self.counter + 1) % 1000
                 if self.mqtt:
                     self.mqtt.publish("service/counter", self.counter, retain=False)
+                self.drop_ways()
                 self.publish()                               # the age of the positions grows
                 try:
                     with open(HEARTBEAT, "w") as f:
@@ -1062,6 +1327,7 @@ class Service:
             time.sleep(0.5)
         self.wake.set()
         self.tag_wake.set()
+        self.wifi_wake.set()
         self.save_state()
         if self.mqtt:
             self.mqtt.stop()
@@ -1076,18 +1342,19 @@ def template(cfg, kind, base=""):
     devices = [d for d in cfg["devices"] if d["enabled"]]
     if kind == "out":
         x.append('<VirtualOut Title="Wo ist?" Comment=%s Address=%s CmdInit="" CloseAfterSend="true" CmdSep="">' % (note, q(base)))
-        rows = [("Positionen abfragen", "refresh", "")] + [("%s Ton abspielen" % d["name"], "sound", d["key"]) for d in devices if d["src"] == "icloud"]
+        rows = [("Positionen abfragen", "refresh", "")] + [("%s Handy suchen" % r["name"], "sound", "&person=" + r["key"]) for r in cfg["presence"]] + [("%s Ton abspielen" % d["name"], "sound", "&device=" + d["key"]) for d in devices if d["src"] == "icloud"]
         for title, do, key in rows:
             x.append('\t<VirtualOutCmd Title=%s Comment="" CmdOnMethod="GET" CmdOn=%s CmdOnHTTP="" CmdOnPost="" CmdOffMethod="GET" CmdOff="" CmdOffHTTP="" CmdOffPost="" Analog="false" Repeat="0" RepeatRate="0"/>'
-                     % (q(title), q("/plugins/%s/trigger.php?key=%s&do=%s%s" % (FOLDER, cfg["trigger_key"], do, "&device=" + key if key else ""))))
+                     % (q(title), q("/plugins/%s/trigger.php?key=%s&do=%s%s" % (FOLDER, cfg["trigger_key"], do, key))))
         return "\r\n".join(x + ["</VirtualOut>", ""])
     port, mqtt = cfg["udp"]["port"], kind == "mqtt"
     if mqtt:
         port = ((read_json(os.path.join(LBHOME, "config", "system", "mqttgateway.json"), {}) or {}).get("Main") or {}).get("udpport") or 11883
     x.append('<VirtualInUdp Title=%s Comment=%s Address="" Port=%s>' % (q("Wo ist?" + (" MQTT" if mqtt else "")), note, q(port)))
-    rows = [("%s %s" % (d["name"], t), d["key"], k) for d in devices for k, t in LABELS.items() if (cfg["coords"] or k not in ("lat", "lon")) and not (d["src"] == "tag" and k in ("charging", "online"))]
+    rows = [("%s %s" % (d["name"], t), d["key"], k) for d in devices for k, t in LABELS.items() if (cfg["coords"] or k not in ("lat", "lon")) and not (d["src"] == "tag" and k in ("charging", "online"))
+            and (k != "wifi" or d.get("wifi")) and (k != "battery_low" or cfg["battery"]["enabled"] and carried(d))]
     if cfg["presence"]:
-        rows = [("%s anwesend" % r["name"], "presence", r["key"]) for r in cfg["presence"]] + [("Jemand zu Hause", "presence", "anyone")] + rows
+        rows = [("%s anwesend" % r["name"], "presence", r["key"]) for r in cfg["presence"]] + [("Jemand zu Hause", "presence", "anyone")] + [("%s kommt heim" % r["name"], "presence", r["key"] + ("/" if mqtt else " ") + "coming") for r in cfg["presence"]] + rows
     for title, a, b in rows + [("Wo ist? Anmeldung nötig", "service", "login"), ("Wo ist? Fehler", "service", "error")]:
         check = "MQTT:\\i%s/%s/%s=\\i\\v" % (cfg["mqtt"]["prefix"], a, b) if mqtt else "%s %s=\\v" % (a, b)
         x.append('\t<VirtualInUdpCmd Title=%s Comment="" Address="" Check=%s Signed="true" Analog="true" SourceValLow="0" DestValLow="0" SourceValHigh="100" DestValHigh="100" DefVal="0" MinVal="-2147483648" MaxVal="2147483647"/>' % (q(title), q(check)))

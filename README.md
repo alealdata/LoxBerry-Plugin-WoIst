@@ -3,7 +3,11 @@
 Meldet Loxone, ob iPhone, Apple Watch, iPad, Mac und AirPods zu Hause sind, dazu Zone, Entfernung und Akku. Loxone kann ein Gerät klingeln
 lassen. Eine Karte zeigt alle Geräte und Zonen. AirTags und Eigenbau-Tags gehen mit ihrer Schlüsseldatei.
 
-- **Anwesenheit je Person** aus mehreren Geräten: iPhone oder Watch, iPhone und Watch, mindestens zwei von drei. Dazu „Jemand zu Hause“
+- **Anwesenheit je Person** aus mehreren Geräten: iPhone oder Watch, iPhone und Watch, mindestens zwei von drei. Dazu „Jemand zu Hause“ und „kommt gerade heim“
+- **WLAN als zweiter Nachweis**, damit die Ankunft schneller bemerkt wird
+- **Handy suchen** je Person, **Akku-Warnung** am Abend
+- **Tracking bei Bedarf:** Weg eines Geräts auf der Karte, für höchstens 4 Stunden
+- **Akkuschonend:** seltenere Abfragen, wenn alle zu Hause sind, und nachts
 - **Zonen** direkt auf der Karte anlegen, verschieben und löschen
 - **Werte** per MQTT oder UDP, Vorlagen für Loxone Config
 - **Sicherung** als Datei und automatisch vor jedem Update
@@ -33,6 +37,7 @@ lassen. Eine Karte zeigt alle Geräte und Zonen. AirTags und Eigenbau-Tags gehen
 | `bin/cloud.py` | Apple-Geräte über iCloud (pyicloud) |
 | `bin/tags.py` | Tags (FindMy.py) |
 | `bin/geo.py`, `bin/presence.py` | Zonen, Anwesenheit je Person |
+| `bin/wifi.py` | iPhones im Heimnetz erkennen |
 | `bin/backup.py` | Sicherung und Backups |
 | `bin/address.py` | Anschrift über OpenStreetMap, anfangs aus |
 | `webfrontend/htmlauth` | Oberfläche, spricht über einen lokalen Socket mit dem Dienst |
