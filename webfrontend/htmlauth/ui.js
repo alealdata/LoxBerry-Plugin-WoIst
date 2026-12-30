@@ -645,7 +645,7 @@ function bindBackup() {
 const serviceCard = () => card("Dienst", `<p class="ds-label">${D.version ? "Version " + esc(D.version) + ", läuft" : D.stopped ? "angehalten" : "läuft nicht"}</p><div class="wo-btns"><button class="ds-btn off" id="v-re">Dienst neu starten</button>${D.version ? '<button class="ds-btn off" id="v-stop">Dienst anhalten</button>' : ""}<button class="ds-btn off" id="v-setup">Einrichtung starten</button><button class="ds-btn off" id="v-log">Protokoll</button><button class="ds-btn off" id="v-slog">Protokoll der Einrichtung</button></div><pre class="wo-log" id="v-out" hidden></pre>`);
 function bindService() {
   on("v-re", b => run(b, "service", { what: "restart" }, "Dienst gestartet"));
-  on("v-stop", b => run(b, "service", { what: "stop" }, "Dienst angehalten"));
+  on("v-stop", b => run(b, "service", { what: "stop" }, "Dienst angehalten. Die Anmeldung bleibt 15 Minuten erhalten"));
   on("v-setup", b => run(b, "setup", {}, "Einrichtung gestartet"));
   const show = name => async () => { const r = await api("log", { name }), o = $("v-out"); if (r.ok) { o.hidden = false; o.textContent = r.log || "(leer)"; o.scrollTop = o.scrollHeight; } };
   on("v-log", show("")); on("v-slog", show("setup"));

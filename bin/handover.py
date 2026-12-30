@@ -1,4 +1,4 @@
-"""Hands the Apple password from the service that ends to the one that starts, when the plugin is updated or restarted. Only through memory.
+"""Hands the Apple password from the service that ends to the one that starts, when the plugin is updated, restarted or stopped for a moment. Only through memory.
 
 A small process of its own holds one page of a file in /dev/shm and locks it, so that it never gets into the swap file on the disk.
 The new service reads it once and wipes it. If nobody comes, it is wiped after 15 minutes. Whatever does not work out ends without a

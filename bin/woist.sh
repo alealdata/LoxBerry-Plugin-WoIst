@@ -1,6 +1,6 @@
 #!/bin/bash
-# Control script for the Wo ist? daemon: start | stop [keep] | restart | status | check
-# stop keep: a new daemon follows at once (update, restart), so the sign-in is handed over in memory
+# Control script for the Wo ist? daemon: start | stop [keep] | pause | restart | status | check
+# stop keep: a new daemon may follow soon (update, restart, pause = stopped in the web page), so the sign-in is handed over in memory
 BINDIR="$(cd "$(dirname "$0")" && pwd)"
 FOLDER="$(basename "$BINDIR")"
 LBHOMEDIR=${LBHOMEDIR:-$(cd "$BINDIR/../../.." && pwd)}
@@ -85,8 +85,9 @@ check() {
 case "$1" in
     start) start ;;
     stop) stop "$2" ;;
+    pause) stop keep ;;
     restart) stop keep; start ;;
     check) check ;;
     status) is_running && echo "running" || echo "stopped" ;;
-    *) echo "Usage: $0 start|stop|restart|status|check"; exit 1 ;;
+    *) echo "Usage: $0 start|stop|pause|restart|status|check"; exit 1 ;;
 esac

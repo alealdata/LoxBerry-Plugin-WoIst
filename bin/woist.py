@@ -37,7 +37,7 @@ import udp  # noqa: E402
 import wifi  # noqa: E402
 from cloud import Cloud, NeedCode, NeedLogin, Temporary  # noqa: E402
 
-VERSION = "0.6.3"
+VERSION = "0.6.4"
 ZONES_MAX = 50                                                  # the same number is in ui.js
 FOLDER = os.path.basename(BINDIR)
 LBHOME = os.environ.get("LBHOMEDIR") or os.path.abspath(os.path.join(BINDIR, "..", "..", ".."))
@@ -1528,7 +1528,7 @@ class Service:
             threading.Thread(target=answer, args=(c,), daemon=True).start()
 
     def end_and_keep(self, *a):
-        """update or restart: a new service follows at once"""
+        """update, restart or stopped in the web page: a new service may follow soon"""
         self.keep, self.running = True, False
 
     def hand_over(self):
@@ -1537,9 +1537,16 @@ class Service:
 
     def take_over(self):
         secret = handover.take(HANDOVER, self.account.get("user", ""))
-        if secret and self.auth["state"] == "ok":
+        if self.auth["state"] != "ok" or not self.account.get("user"):
+            return
+        if secret:
             self.secret = secret
             log("INFO", "Anmeldung vom vorigen Dienst übernommen")
+        elif not self.auth.get("told"):                      # once until the next sign-in, not at every start
+            self.auth["told"] = True
+            self.save_state()
+            log("WARNING", "Nach dem Neustart fehlt das Passwort, bitte im Plugin neu anmelden")
+            notify("Wo ist?: Nach einem Neustart kennt das Plugin dein Apple-Passwort nicht mehr. Öffne das Plugin und melde dich neu an. Bis Apple eine neue Anmeldung verlangt, kommen die Positionen noch einige Stunden weiter.")
 
     def run(self):
         os.makedirs(RAMDIR, mode=0o700, exist_ok=True)

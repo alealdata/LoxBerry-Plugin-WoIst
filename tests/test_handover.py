@@ -20,6 +20,10 @@ class Service(unittest.TestCase):
         for f in (woist.CFG_FILE, woist.STATE_FILE, woist.ACCOUNT_FILE):
             if os.path.exists(f):
                 os.remove(f)
+        self.notes = []
+        p = mock.patch.object(woist, "notify", self.notes.append)
+        p.start()
+        self.addCleanup(p.stop)
         self.s = fake.service()
         self.s.cfg["mqtt"]["enabled"] = False
 
@@ -91,6 +95,35 @@ class Service(unittest.TestCase):
         with mock.patch.object(handover, "take", return_value="richtig"):
             new.take_over()
         self.assertIsNone(new.secret)
+
+    def test_reboot(self):
+        """nothing was handed over: tell it at once, but only once until the next sign-in"""
+        def start(found=None):
+            s = fake.service()
+            s.cfg["mqtt"]["enabled"] = False
+            with mock.patch.object(handover, "take", return_value=found):
+                s.take_over()
+            return s
+        start()
+        self.assertEqual(self.notes, [], "never signed in")
+        self.login()
+        start("richtig")
+        self.assertEqual(self.notes, [])
+        s = start()
+        self.assertEqual(len(self.notes), 1)
+        self.assertIn("neu an", self.notes[0])
+        self.assertEqual(s.auth["state"], "ok", "the session still works for a while")
+        start()
+        self.assertEqual(len(self.notes), 1)
+        self.s = s
+        self.login()
+        start()
+        self.assertEqual(len(self.notes), 2)
+        s = start()
+        s.set_auth("login", "abgelaufen")
+        self.assertEqual(len(self.notes), 3)
+        start()
+        self.assertEqual(len(self.notes), 3, "already known")
 
     def renew(self, s):
         return s.handle({"action": "get"})["auth"]["renew"]

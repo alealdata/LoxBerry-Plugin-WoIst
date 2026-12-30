@@ -46,7 +46,7 @@ case 'service':
     $what = isset($q['what']) ? $q['what'] : '';
     if (!in_array($what, array('restart', 'stop'), true)) fail('Unbekannt');
     if ($what === 'stop') @touch(LBPLOGDIR . '/stopped_by_user'); else @unlink(LBPLOGDIR . '/stopped_by_user');
-    $r = wo_service($what);
+    $r = wo_service($what === 'stop' ? 'pause' : $what);
     out(array('ok' => in_array(strtok($r, "\n"), array('stopped', 'started', 'running'), true) && strpos($r, 'failed') === false && strpos($r, 'setup') === false, 'error' => 'Der Dienst startet nicht. Sieh ins Protokoll oder starte die Einrichtung neu'));
 
 case 'setup':
