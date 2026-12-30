@@ -44,15 +44,17 @@ const insecure = what => `<div class="wo-warn"><b>Diese Verbindung ist nicht ver
 const codeInput = id => input(id, "", 'inputmode="numeric" autocomplete="one-time-code" maxlength="7"');
 function loginCard() {
   const a = D.auth;
-  if (a.state === "ok") return "";
+  const again = a.state === "ok";                         // still signed in, but the service has restarted without the password
+  if (again && (a.renew || !a.user)) return "";
   if (a.state === "code") return card("Code eingeben", `<p>${esc(a.text)}.</p><div class="wo-grid">${field("Code mit 6 Ziffern", codeInput("l-code"))}</div>
     <div class="wo-btns"><button class="ds-btn" id="l-send">Bestätigen</button><button class="ds-btn off" id="l-new">Neuen Code anfordern</button><button class="ds-btn off" id="l-out">Abbrechen</button></div>`);
-  if (!SECURE) return card("Bei Apple anmelden", (a.text ? `<div class="wo-warn">${esc(a.text)}</div>` : "") + insecure("Dein Apple-Passwort nimmt das Plugin"));
-  return card("Bei Apple anmelden", `${a.text ? `<div class="wo-warn">${esc(a.text)}</div>` : ""}
+  const title = again ? "Bitte einmal neu anmelden" : "Bei Apple anmelden", why = again ? `<p>Nach dem Neustart kennt das Plugin dein Passwort nicht mehr. Die Anmeldung läuft noch einige Stunden weiter, dann verlangt Apple eine neue. Melde dich am besten gleich an.</p>` : "";
+  if (!SECURE) return card(title, why + (a.text ? `<div class="wo-warn">${esc(a.text)}</div>` : "") + insecure("Dein Apple-Passwort nimmt das Plugin"));
+  return card(title, `${why}${a.text ? `<div class="wo-warn">${esc(a.text)}</div>` : ""}
     <p>Für iPhone, Watch, iPad, Mac und AirPods. Danach fragt Apple nach einem Code.</p>
     <div class="wo-grid">${field("Apple-Account", input("l-user", a.user, 'type="text" autocomplete="username"'))}${field("Passwort", input("l-pw", "", 'type="password" autocomplete="current-password"'))}</div>
     <div class="wo-btns"><button class="ds-btn" id="l-go">Anmelden</button></div>
-    <p class="ds-hint">Die Anmeldung geht direkt vom LoxBerry an Apple. Apple bietet dafür keine offizielle Schnittstelle an; ändert Apple etwas, kann das Plugin ausfallen. Das Passwort wird nicht gespeichert, es bleibt nur bis zum Neustart des Dienstes im Arbeitsspeicher.</p>`);
+    <p class="ds-hint">Die Anmeldung geht direkt vom LoxBerry an Apple. Apple bietet dafür keine offizielle Schnittstelle an; ändert Apple etwas, kann das Plugin ausfallen. Das Passwort bleibt nur im Arbeitsspeicher. Nach einem Neustart des LoxBerry musst du dich neu anmelden.</p>`);
 }
 function bindLogin() {
   on("l-go", b => run(b, "login", { user: val("l-user"), password: $("l-pw").value }, "Apple hat geantwortet"));
@@ -81,7 +83,7 @@ function byPerson(list, of) {
 const personName = p => p ? esc(p) : "Ohne Person";
 function lead() {
   const act = D.devices.filter(d => d.enabled);
-  if (D.auth.state !== "ok" && !act.some(d => d.src === "tag")) return D.auth.state === "code" ? "Apple wartet auf den Code" : "Noch nicht bei Apple angemeldet";
+  if (D.auth.state !== "ok" && !act.some(d => d.src === "tag")) return D.auth.state === "code" ? "Apple wartet auf den Code" : D.auth.state === "login" && D.auth.user ? "Neue Anmeldung bei Apple nötig" : "Noch nicht bei Apple angemeldet";
   if (!act.length) return "Noch kein Gerät ausgewählt";
   if (!D.config.zones.length) return "Dein Zuhause fehlt noch";
   const known = D.config.presence.filter(r => r.key in D.present);

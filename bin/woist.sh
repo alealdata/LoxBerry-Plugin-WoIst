@@ -1,5 +1,6 @@
 #!/bin/bash
-# Control script for the Wo ist? daemon: start | stop | restart | status | check
+# Control script for the Wo ist? daemon: start | stop [keep] | restart | status | check
+# stop keep: a new daemon follows at once (update, restart), so the sign-in is handed over in memory
 BINDIR="$(cd "$(dirname "$0")" && pwd)"
 FOLDER="$(basename "$BINDIR")"
 LBHOMEDIR=${LBHOMEDIR:-$(cd "$BINDIR/../../.." && pwd)}
@@ -53,10 +54,11 @@ start() {
 }
 
 stop() {
-    local pids
+    local pids sig=TERM
+    [ "$1" = keep ] && sig=USR1
     pids="$(daemon_pids)"
     if [ -n "$pids" ]; then
-        kill $pids 2>/dev/null
+        kill -$sig $pids 2>/dev/null
         for i in $(seq 1 10); do is_running || break; sleep 1; done
         pids="$(daemon_pids)"
         [ -n "$pids" ] && kill -9 $pids 2>/dev/null
@@ -76,14 +78,14 @@ check() {
     age=$(( now - $(stat -c %Y "$hb" 2>/dev/null || echo "$now") ))
     if [ "$age" -gt 300 ]; then
         echo "$(date '+%Y-%m-%d %H:%M:%S') WARNING Watchdog: Daemon reagiert seit ${age}s nicht - Neustart" >> "$LOGDIR/woist.log"
-        stop; start
+        stop keep; start
     fi
 }
 
 case "$1" in
     start) start ;;
-    stop) stop ;;
-    restart) stop; start ;;
+    stop) stop "$2" ;;
+    restart) stop keep; start ;;
     check) check ;;
     status) is_running && echo "running" || echo "stopped" ;;
     *) echo "Usage: $0 start|stop|restart|status|check"; exit 1 ;;

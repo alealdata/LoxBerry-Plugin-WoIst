@@ -27,6 +27,7 @@ sys.path.insert(0, BINDIR)
 import address  # noqa: E402
 import backup  # noqa: E402
 import geo  # noqa: E402
+import handover  # noqa: E402
 import journal  # noqa: E402
 import places  # noqa: E402
 import presence  # noqa: E402
@@ -36,7 +37,7 @@ import udp  # noqa: E402
 import wifi  # noqa: E402
 from cloud import Cloud, NeedCode, NeedLogin, Temporary  # noqa: E402
 
-VERSION = "0.6.2"
+VERSION = "0.6.3"
 ZONES_MAX = 50                                                  # the same number is in ui.js
 FOLDER = os.path.basename(BINDIR)
 LBHOME = os.environ.get("LBHOMEDIR") or os.path.abspath(os.path.join(BINDIR, "..", "..", ".."))
@@ -45,6 +46,7 @@ DATADIR = os.path.join(LBHOME, "data", "plugins", FOLDER)
 LOGDIR = os.path.join(LBHOME, "log", "plugins", FOLDER)
 RAMDIR = os.path.join("/dev/shm", FOLDER) if os.path.isdir("/dev/shm") else LOGDIR
 GENERAL_JSON = os.path.join(LBHOME, "config", "system", "general.json")
+HANDOVER = os.path.join(RAMDIR, "handover")
 LOG_FILE, HEARTBEAT, SOCKET = os.path.join(LOGDIR, "woist.log"), os.path.join(RAMDIR, "heartbeat"), os.path.join(RAMDIR, "woist.sock")
 STATE_FILE, ACCOUNT_FILE = os.path.join(DATADIR, "state.json"), os.path.join(DATADIR, "account.json")
 SESSION_DIR, TAG_DIR = os.path.join(DATADIR, "session"), os.path.join(DATADIR, "tags")
@@ -287,6 +289,7 @@ class Service:
         self.house = st["house"] if isinstance(st.get("house"), dict) else {}                  # did the last one leave?
         self.projects, self.project_lock = {}, threading.Lock()
         self.pending = None                                   # account of a sign-in that still waits for its code
+        self.secret, self.trying, self.keep = None, None, False      # password: only here in memory, to renew the session; that of a sign-in under way; hand it over
 
     # -------------------------------------------------------------- state
 
@@ -300,6 +303,8 @@ class Service:
             was = a["state"]
             a.clear()
             a.update(state=state, text=text)
+            if not tags and state in ("login", "none"):
+                self.secret = self.trying = None             # refused or signed out: of no more use
             self.save_state()
         if state in ("login", "code") and was == "ok" and not quiet:
             log("WARNING", "Anmeldung nötig%s: %s" % (" (Tags)" if tags else "", text))
@@ -687,7 +692,7 @@ class Service:
         if self.auth["state"] == "ok":
             with self.cloud_lock:
                 try:
-                    self.cloud.start(self.account.get("user", ""), None, self.cfg["family"])
+                    self.cloud.start(self.account.get("user", ""), self.secret, self.cfg["family"])
                 except NeedCode as e:
                     self.set_auth("code", str(e))
                 except NeedLogin as e:
@@ -947,7 +952,7 @@ class Service:
             return {"now": int(time.time()), "version": VERSION, "config": {k: v for k, v in self.cfg.items() if k != "devices"}, "devices": rows,
                     "present": self.presences(), "at": self.at, "coming": self.comings(), "eta": self.etas(), "pause": self.pause() // 60, "all_home": self.all_home(), "wifi_error": self.wifi_error,
                     "places": [{"id": p["id"], "lat": p["lat"], "lon": p["lon"], "days": len(p["days"]), "ago": datetime.date.today().toordinal() - max(p["days"]), "address": p.get("addr", "") if self.cfg["address"] else ""} for p in places.suggested(self.places, self.cfg["zones"])] if self.cfg["places"] else [], "found": [{k: f[k] for k in ("id", "name", "model", "owner", "person", "status")} | {"located": bool(f["loc"]), "old": f["id"] in old} for f in self.found if f["id"] not in known],
-                    "auth": dict(self.auth, user=self.account.get("user", "")), "error": self.error, "polled": self.polled,
+                    "auth": dict(self.auth, user=self.account.get("user", ""), renew=bool(self.secret)), "error": self.error, "polled": self.polled,
                     "backups": backup.listed(BACKUP_DIR), "undo": bool(self.before()),
                     "tags": dict(self.tag_auth, installed=tagmod.installed(), error=self.tag_error, polled=self.tag_polled),
                     "mqtt": {"connected": bool(self.mqtt and self.mqtt.connected), "error": self.mqtt.error if self.mqtt else ""}, "udp_error": self.udp_error}
@@ -961,6 +966,7 @@ class Service:
 
     def signed_in(self):
         self.account, self.pending = self.pending or self.account, None
+        self.secret, self.trying = self.trying or self.secret, None
         write_json(ACCOUNT_FILE, self.account)
         self.error, self.fails = "", 0
         self.set_auth("ok")
@@ -970,7 +976,7 @@ class Service:
     def op_login(self, q):
         user, pw = self.credentials(q)
         with self.cloud_lock:
-            self.pending = {"user": user}          # the password only stays in memory
+            self.pending, self.trying, self.secret = {"user": user}, pw, None          # the password only stays in memory
             try:
                 self.cloud.start(user, pw, self.cfg["family"], fresh=True)
             except NeedCode as e:
@@ -1277,7 +1283,7 @@ class Service:
         with self.cloud_lock:
             self.found = []
             try:
-                self.cloud.start(self.account.get("user", ""), None, self.cfg["family"])
+                self.cloud.start(self.account.get("user", ""), self.secret, self.cfg["family"])
             except NeedCode as e:
                 self.set_auth("code", str(e))
             except NeedLogin as e:
@@ -1521,11 +1527,28 @@ class Service:
                 continue
             threading.Thread(target=answer, args=(c,), daemon=True).start()
 
+    def end_and_keep(self, *a):
+        """update or restart: a new service follows at once"""
+        self.keep, self.running = True, False
+
+    def hand_over(self):
+        if self.keep and self.secret and self.auth["state"] == "ok":
+            log("INFO", "Anmeldung an den neuen Dienst übergeben" if handover.give(HANDOVER, self.account.get("user", ""), self.secret) else "Anmeldung nicht übergeben, bitte im Plugin neu anmelden")
+
+    def take_over(self):
+        secret = handover.take(HANDOVER, self.account.get("user", ""))
+        if secret and self.auth["state"] == "ok":
+            self.secret = secret
+            log("INFO", "Anmeldung vom vorigen Dienst übernommen")
+
     def run(self):
         os.makedirs(RAMDIR, mode=0o700, exist_ok=True)
         log("INFO", "Dienst gestartet (Version %s, %d Gerät(e), %d Zone(n))" % (VERSION, len(self.cfg["devices"]), len(self.cfg["zones"])))
         for s in (signal.SIGTERM, signal.SIGINT):
             signal.signal(s, lambda *a: setattr(self, "running", False))
+        if hasattr(signal, "SIGUSR1"):
+            signal.signal(signal.SIGUSR1, self.end_and_keep)
+        self.take_over()
         self.start_mqtt()
         for t in (self.serve, self.cloud_loop, self.tag_loop, self.address_loop, self.wifi_loop):
             threading.Thread(target=t, daemon=True).start()
@@ -1550,6 +1573,7 @@ class Service:
         self.save_state()
         if self.mqtt:
             self.mqtt.stop()
+        self.hand_over()
         log("INFO", "Dienst beendet")
 
 

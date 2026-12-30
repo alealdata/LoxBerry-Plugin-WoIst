@@ -41,6 +41,8 @@ def explain(e):
         return Temporary("Apple antwortet gerade nicht (Fehler %s)" % (status or code))
     if isinstance(e, (x.PyiCloudConnectionException, requests.RequestException, TimeoutError, ConnectionError)):
         return Temporary("Keine Verbindung zu Apple")
+    if isinstance(e, x.PyiCloudFailedLoginException) and "No password set" in map(str, e.args):      # Apple has refused nothing
+        return NeedLogin("Apple verlangt eine neue Anmeldung, und nach einem Neustart kennt das Plugin dein Passwort nicht mehr")
     if isinstance(e, x.PyiCloudFailedLoginException):
         return NeedLogin("Apple lehnt die Anmeldung ab. Stimmen Apple-Account und Passwort?")
     if isinstance(e, (x.PyiCloudAuthRequiredException, x.PyiCloud2FARequiredException, x.PyiCloud2SARequiredException)):

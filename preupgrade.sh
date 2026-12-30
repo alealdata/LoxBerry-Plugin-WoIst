@@ -37,7 +37,7 @@ if [ "$(count "$CFG")" -gt 0 ]; then
         exit 2
     fi
 fi
-LBHOMEDIR="$LBHOME" bash "$LBHOME/bin/plugins/$PFOLDER/woist.sh" stop >/dev/null 2>&1
+LBHOMEDIR="$LBHOME" bash "$LBHOME/bin/plugins/$PFOLDER/woist.sh" stop keep >/dev/null 2>&1
 mkdir -p "$KEEP"
 [ -s "$CFG" ] && cp -p "$CFG" "$KEEP/woist.json"
 for x in venv session tags account.json state.json places.json journal.json before_restore.json; do
