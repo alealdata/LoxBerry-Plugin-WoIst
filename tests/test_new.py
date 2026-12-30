@@ -1,4 +1,5 @@
 """Silent devices, WLAN, coming home, battery warning, saver and tracking with a simulated Apple"""
+import os
 import time
 import unittest
 
@@ -304,6 +305,21 @@ class New(test_woist.Base):
         for trail, home in (([], 100), (way[:2], 700), (way, 5000), (way, 1900), ([[0, 9000], [600, 8800]], 700)):
             self.assertEqual(presence.learn(trail, home, [[1, 1]]), [[1, 1]])
         self.assertEqual(len(presence.learn(way, 2040, [[5000, 500]] * 60)), 60)
+
+    def test_many_zones(self):
+        self.link("any", self.a["key"])
+        home = self.s.cfg["zones"][0]
+        many = lambda n: [home] + [{"id": 0, "name": "Ort %d" % i, "lat": home["lat"] + i * 0.02, "lon": home["lon"], "radius": 200} for i in range(1, n)]  # noqa: E731
+        self.assertIn("50", str(self.ask("save_zones", False, zones=many(51))))
+        self.assertEqual(len(self.s.cfg["zones"]), 1)
+        self.ask("save_zones", zones=many(50))
+        zones = self.ask("get")["config"]["zones"]
+        self.assertEqual((len(zones), len({z["id"] for z in zones})), (50, 50))
+        self.st(self.a)["loc"]["ts"] -= 7200
+        self.go(self.a, 49 * 0.02 * 111195, 5)
+        self.assertEqual(self.st(self.a)["zone"], zones[49]["id"], "the last one works like the others")
+        with open(os.path.join(os.path.dirname(fake.HERE), "webfrontend", "htmlauth", "ui.js"), encoding="utf-8") as f:
+            self.assertIn("zs.length >= %d)" % woist.ZONES_MAX, f.read())
 
     def test_learn_service(self):
         self.link("any", self.a["key"], self.b["key"])

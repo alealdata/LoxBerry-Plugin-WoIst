@@ -204,7 +204,7 @@ const clampRadius = v => Math.min(20000, Math.max(50, Math.round(v / 10) * 10));
 // id 0: a new zone in the middle of the map
 function editZone(id, at) {
   const zs = D.config.zones, i = zs.findIndex(z => z.id === id), c = at ? { lat: at.lat, lng: at.lon } : M.map.getCenter();
-  if (i < 0 && zs.length >= 12) return toast("Höchstens 12 Zonen", true);
+  if (i < 0 && zs.length >= 50) return toast("Höchstens 50 Zonen", true);
   E = i < 0 ? { id: 0, name: zs.length ? "" : "Zuhause", lat: c.lat, lon: c.lng, radius: 150 } : Object.assign({}, zs[i]);
   const home = i === 0 || !zs.length, src = located();
   dirty = true;

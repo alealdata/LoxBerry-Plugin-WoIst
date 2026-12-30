@@ -36,7 +36,8 @@ import udp  # noqa: E402
 import wifi  # noqa: E402
 from cloud import Cloud, NeedCode, NeedLogin, Temporary  # noqa: E402
 
-VERSION = "0.6.1"
+VERSION = "0.6.2"
+ZONES_MAX = 50                                                  # the same number is in ui.js
 FOLDER = os.path.basename(BINDIR)
 LBHOME = os.environ.get("LBHOMEDIR") or os.path.abspath(os.path.join(BINDIR, "..", "..", ".."))
 CFG_FILE = os.path.join(LBHOME, "config", "plugins", FOLDER, "woist.json")
@@ -1109,8 +1110,8 @@ class Service:
 
     def check_zones(self, rows):
         ids = set()
-        if not isinstance(rows, list) or len(rows) > 12:
-            raise Bad("Höchstens 12 Zonen")
+        if not isinstance(rows, list) or len(rows) > ZONES_MAX:
+            raise Bad("Höchstens %d Zonen" % ZONES_MAX)
         out = []
         for z in rows:
             z = z if isinstance(z, dict) else {}
